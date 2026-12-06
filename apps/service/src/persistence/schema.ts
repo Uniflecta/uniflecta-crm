@@ -14,6 +14,134 @@ import {
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 
+export const tenants = pgTable("tenants", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  name: text("name").notNull(),
+  status: text("status").notNull().default("active"),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+export const actors = pgTable(
+  "actors",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    subjectId: text("subject_id").notNull(),
+    displayName: text("display_name"),
+    status: text("status").notNull().default("active"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [uniqueIndex("actors_subject_id_uq").on(table.subjectId)],
+);
+
+export const tenantMemberships = pgTable(
+  "tenant_memberships",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id),
+    actorId: uuid("actor_id")
+      .notNull()
+      .references(() => actors.id),
+    status: text("status").notNull().default("active"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("tenant_memberships_tenant_id_id_uq").on(
+      table.tenantId,
+      table.id,
+    ),
+    uniqueIndex("tenant_memberships_tenant_actor_uq").on(
+      table.tenantId,
+      table.actorId,
+    ),
+    index("tenant_memberships_actor_idx").on(table.actorId, table.status),
+  ],
+);
+
+export const teams = pgTable(
+  "teams",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id),
+    name: text("name").notNull(),
+    status: text("status").notNull().default("active"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("teams_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("teams_tenant_name_uq").on(table.tenantId, table.name),
+  ],
+);
+
+export const businessUnits = pgTable(
+  "business_units",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id),
+    name: text("name").notNull(),
+    parentBusinessUnitId: uuid("parent_business_unit_id"),
+    status: text("status").notNull().default("active"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("business_units_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("business_units_tenant_name_uq").on(table.tenantId, table.name),
+    foreignKey({
+      name: "business_units_parent_same_tenant_fk",
+      columns: [table.tenantId, table.parentBusinessUnitId],
+      foreignColumns: [table.tenantId, table.id],
+    }),
+    check(
+      "business_units_not_own_parent_ck",
+      sql`${table.parentBusinessUnitId} IS NULL OR ${table.parentBusinessUnitId} <> ${table.id}`,
+    ),
+  ],
+);
+
+export const teamMemberships = pgTable(
+  "team_memberships",
+  {
+    tenantId: uuid("tenant_id").notNull(),
+    teamId: uuid("team_id").notNull(),
+    actorId: uuid("actor_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("team_memberships_pk").on(
+      table.tenantId,
+      table.teamId,
+      table.actorId,
+    ),
+    foreignKey({
+      name: "team_memberships_team_same_tenant_fk",
+      columns: [table.tenantId, table.teamId],
+      foreignColumns: [teams.tenantId, teams.id],
+    }),
+    foreignKey({
+      name: "team_memberships_actor_same_tenant_fk",
+      columns: [table.tenantId, table.actorId],
+      foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId],
+    }),
+  ],
+);
+
 const auditColumns = () => ({
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
@@ -52,6 +180,26 @@ export const accounts = pgTable(
   },
   (table) => [
     uniqueIndex("accounts_tenant_id_id_uq").on(table.tenantId, table.id),
+    foreignKey({
+      name: "accounts_owner_membership_same_tenant_fk",
+      columns: [table.tenantId, table.ownerId],
+      foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId],
+    }),
+    foreignKey({
+      name: "accounts_secondary_owner_membership_same_tenant_fk",
+      columns: [table.tenantId, table.secondaryOwnerId],
+      foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId],
+    }),
+    foreignKey({
+      name: "accounts_business_unit_same_tenant_fk",
+      columns: [table.tenantId, table.businessUnitId],
+      foreignColumns: [businessUnits.tenantId, businessUnits.id],
+    }),
+    foreignKey({
+      name: "accounts_tenant_fk",
+      columns: [table.tenantId],
+      foreignColumns: [tenants.id],
+    }),
     index("accounts_tenant_status_idx").on(table.tenantId, table.status),
     index("accounts_tenant_owner_idx").on(table.tenantId, table.ownerId),
     index("accounts_tenant_parent_idx").on(
@@ -95,6 +243,26 @@ export const contacts = pgTable(
   },
   (table) => [
     uniqueIndex("contacts_tenant_id_id_uq").on(table.tenantId, table.id),
+    foreignKey({
+      name: "contacts_owner_membership_same_tenant_fk",
+      columns: [table.tenantId, table.ownerId],
+      foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId],
+    }),
+    foreignKey({
+      name: "contacts_secondary_owner_membership_same_tenant_fk",
+      columns: [table.tenantId, table.secondaryOwnerId],
+      foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId],
+    }),
+    foreignKey({
+      name: "contacts_business_unit_same_tenant_fk",
+      columns: [table.tenantId, table.businessUnitId],
+      foreignColumns: [businessUnits.tenantId, businessUnits.id],
+    }),
+    foreignKey({
+      name: "contacts_tenant_fk",
+      columns: [table.tenantId],
+      foreignColumns: [tenants.id],
+    }),
     index("contacts_tenant_status_idx").on(table.tenantId, table.status),
     index("contacts_tenant_owner_idx").on(table.tenantId, table.ownerId),
     index("contacts_tenant_name_idx").on(

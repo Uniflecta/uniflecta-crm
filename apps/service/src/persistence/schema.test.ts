@@ -8,6 +8,12 @@ describe("M01 persistence schema", () => {
 
     expect(names).toEqual(
       expect.arrayContaining([
+        "tenants",
+        "actors",
+        "tenant_memberships",
+        "teams",
+        "business_units",
+        "team_memberships",
         "accounts",
         "contacts",
         "account_addresses",
