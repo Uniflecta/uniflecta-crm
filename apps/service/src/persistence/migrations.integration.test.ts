@@ -1,0 +1,248 @@
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { readMigrationFiles } from "drizzle-orm/migrator";
+import { Pool } from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import * as schema from "./schema.js";
+
+const databaseUrl = process.env.MIGRATION_TEST_DATABASE_URL;
+const describeIfDatabase = databaseUrl ? describe : describe.skip;
+const migrationFolder = new URL("../../drizzle/", import.meta.url).pathname;
+
+async function applyMigrations(pool: Pool, startIndex: number, endIndex: number) {
+  const migrationJournal = JSON.parse(
+    await readFile(new URL("../../drizzle/meta/_journal.json", import.meta.url), "utf8"),
+  ) as { entries: Array<{ tag: string }> };
+  const migrationCount = migrationJournal.entries.slice(startIndex, endIndex).length;
+  const migrations = readMigrationFiles({ migrationsFolder: migrationFolder }).slice(
+    startIndex,
+    startIndex + migrationCount,
+  );
+  const migrationClient = await pool.connect();
+  try {
+    await migrationClient.query("CREATE SCHEMA IF NOT EXISTS drizzle");
+    await migrationClient.query(`
+      CREATE TABLE IF NOT EXISTS drizzle.__drizzle_migrations (
+        id SERIAL PRIMARY KEY,
+        hash text NOT NULL,
+        created_at bigint
+      )
+    `);
+    for (const migration of migrations) {
+      for (const statement of migration.sql) {
+        if (statement.trim()) await migrationClient.query(statement);
+      }
+      await migrationClient.query(
+        "INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ($1, $2)",
+        [migration.hash, migration.folderMillis],
+      );
+    }
+  } finally {
+    migrationClient.release();
+  }
+}
+
+describeIfDatabase("PostgreSQL migrations", () => {
+  const databaseName = `m01_migration_test_${randomUUID().replaceAll("-", "")}`;
+  let adminPool: Pool;
+  let cleanDatabasePool: Pool;
+  let upgradeDatabasePool: Pool;
+
+  beforeAll(async () => {
+    if (!databaseUrl) return;
+
+    adminPool = new Pool({ connectionString: databaseUrl, max: 1 });
+    const isolatedDatabaseUrl = new URL(databaseUrl);
+    isolatedDatabaseUrl.pathname = `/${databaseName}`;
+    const upgradeDatabaseName = `${databaseName}_upgrade`;
+    const upgradeDatabaseUrl = new URL(databaseUrl);
+    upgradeDatabaseUrl.pathname = `/${upgradeDatabaseName}`;
+    await adminPool.query(`CREATE DATABASE "${databaseName}"`);
+    await adminPool.query(`CREATE DATABASE "${upgradeDatabaseName}"`);
+    cleanDatabasePool = new Pool({ connectionString: isolatedDatabaseUrl.toString(), max: 1 });
+    upgradeDatabasePool = new Pool({ connectionString: upgradeDatabaseUrl.toString(), max: 1 });
+
+    const database = drizzle(cleanDatabasePool, { schema });
+    await migrate(database, { migrationsFolder: migrationFolder });
+    const targetDatabase = await upgradeDatabasePool.query(
+      "SELECT current_database() AS database_name, to_regclass('public.account_addresses') AS existing_table",
+    );
+    if (targetDatabase.rows[0].existing_table !== null) {
+      throw new Error(`Upgrade database ${targetDatabase.rows[0].database_name} was not empty.`);
+    }
+    await applyMigrations(upgradeDatabasePool, 0, 3);
+    await upgradeDatabasePool.query(
+      "INSERT INTO contacts (id, tenant_id, given_name) VALUES ($1, $2, 'Legacy contact')",
+      [randomUUID(), randomUUID()],
+    );
+    await upgradeDatabasePool.query(
+      "INSERT INTO accounts (id, tenant_id, legal_name) VALUES ($1, $2, 'Legacy account')",
+      [randomUUID(), randomUUID()],
+    );
+    await applyMigrations(upgradeDatabasePool, 3, 4);
+  }, 30_000);
+
+  afterAll(async () => {
+    try {
+      await cleanDatabasePool?.end();
+      await upgradeDatabasePool?.end();
+    } finally {
+      if (adminPool) {
+        try {
+          await adminPool.query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ($1, $2) AND pid <> pg_backend_pid()",
+            [databaseName, `${databaseName}_upgrade`],
+          );
+          await adminPool.query(`DROP DATABASE IF EXISTS "${databaseName}"`);
+          await adminPool.query(`DROP DATABASE IF EXISTS "${databaseName}_upgrade"`);
+        } finally {
+          await adminPool.end();
+        }
+      }
+    }
+  });
+
+  it("applies all migrations into an isolated PostgreSQL database", async () => {
+    const result = await cleanDatabasePool.query(
+      "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
+    );
+    expect(result.rows[0].count).toBe(4);
+
+    const requiredTables = [
+      "tenants",
+      "actors",
+      "tenant_memberships",
+      "contacts",
+      "accounts",
+      "contact_emails",
+      "contact_account_affiliations",
+      "contact_relationships",
+      "account_relationships",
+    ];
+    const tables = await cleanDatabasePool.query(
+      "SELECT table_name FROM information_schema.tables WHERE table_schema = $1",
+      ["public"],
+    );
+    expect(tables.rows.map((row: { table_name: string }) => row.table_name)).toEqual(
+      expect.arrayContaining(requiredTables),
+    );
+  });
+
+  it("upgrades existing contact/account rows from migration 0002", async () => {
+    const result = await upgradeDatabasePool.query(
+      `SELECT c.tenant_id, t.name
+       FROM contacts c
+       JOIN tenants t ON t.id = c.tenant_id
+       WHERE c.given_name = 'Legacy contact'`,
+    );
+    expect(result.rowCount).toBe(1);
+    expect(result.rows[0].name).toBe(`Migrated tenant ${result.rows[0].tenant_id}`);
+    const accountResult = await upgradeDatabasePool.query(
+      `SELECT a.tenant_id, t.name
+       FROM accounts a
+       JOIN tenants t ON t.id = a.tenant_id
+       WHERE a.legal_name = 'Legacy account'`,
+    );
+    expect(accountResult.rowCount).toBe(1);
+    expect(accountResult.rows[0].name).toBe(`Migrated tenant ${accountResult.rows[0].tenant_id}`);
+    const tenantCount = await upgradeDatabasePool.query(
+      "SELECT count(*)::int AS count FROM tenants",
+    );
+    expect(tenantCount.rows[0].count).toBe(2);
+    const migrations = await upgradeDatabasePool.query(
+      "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
+    );
+    expect(migrations.rows[0].count).toBe(4);
+  });
+
+  it("enforces tenant boundaries, active primary uniqueness, and relationship constraints", async () => {
+    const tenantA = randomUUID();
+    const tenantB = randomUUID();
+    const actorA = randomUUID();
+    const actorB = randomUUID();
+    const contactA = randomUUID();
+    const contactB = randomUUID();
+    const accountA = randomUUID();
+
+    const connection = await cleanDatabasePool.connect();
+    await connection.query("BEGIN");
+    try {
+      const expectConstraintError = async (
+        code: string,
+        query: string,
+        parameters: readonly unknown[],
+      ) => {
+        await connection.query("SAVEPOINT expected_constraint_error");
+        try {
+          await connection.query(query, [...parameters]);
+          throw new Error(`Expected PostgreSQL constraint error ${code}.`);
+        } catch (error) {
+          await connection.query("ROLLBACK TO SAVEPOINT expected_constraint_error");
+          expect(error).toMatchObject({ code });
+        }
+        await connection.query("RELEASE SAVEPOINT expected_constraint_error");
+      };
+
+      await connection.query(
+        "INSERT INTO tenants (id, name) VALUES ($1, 'tenant A'), ($2, 'tenant B')",
+        [tenantA, tenantB],
+      );
+      await connection.query(
+        "INSERT INTO actors (id, subject_id) VALUES ($1, 'actor A'), ($2, 'actor B')",
+        [actorA, actorB],
+      );
+      await connection.query(
+        "INSERT INTO tenant_memberships (tenant_id, actor_id) VALUES ($1, $2), ($3, $4)",
+        [tenantA, actorA, tenantB, actorB],
+      );
+      await connection.query(
+        "INSERT INTO contacts (id, tenant_id, given_name) VALUES ($1, $2, 'A'), ($3, $4, 'B')",
+        [contactA, tenantA, contactB, tenantB],
+      );
+      const additionalContact = randomUUID();
+      await connection.query(
+        "INSERT INTO contacts (id, tenant_id, given_name) VALUES ($1, $2, 'Additional')",
+        [additionalContact, tenantA],
+      );
+      await connection.query(
+        "INSERT INTO accounts (id, tenant_id, legal_name) VALUES ($1, $2, 'Account A')",
+        [accountA, tenantA],
+      );
+      await expectConstraintError(
+        "23503",
+        "INSERT INTO account_addresses (tenant_id, account_id, purpose, line1) VALUES ($1, $2, 'billing', 'Example')",
+        [tenantB, accountA],
+      );
+
+      await connection.query(
+        "INSERT INTO contact_emails (tenant_id, contact_id, email, normalized_email, is_primary) VALUES ($1, $2, 'a@example.test', 'a@example.test', true)",
+        [tenantA, contactA],
+      );
+      await expectConstraintError(
+        "23505",
+        "INSERT INTO contact_emails (tenant_id, contact_id, email, normalized_email, is_primary) VALUES ($1, $2, 'b@example.test', 'b@example.test', true)",
+        [tenantA, contactA],
+      );
+      await expectConstraintError(
+        "23503",
+        "INSERT INTO contacts (tenant_id, owner_id) VALUES ($1, $2)",
+        [tenantA, actorB],
+      );
+      await expectConstraintError(
+        "23503",
+        "INSERT INTO contact_relationships (tenant_id, source_contact_id, target_contact_id, relationship_type, valid_from) VALUES ($1, $2, $3, 'referral', current_date)",
+        [tenantA, contactA, contactB],
+      );
+      await expectConstraintError(
+        "23514",
+        "INSERT INTO contact_relationships (tenant_id, source_contact_id, target_contact_id, relationship_type, valid_from, valid_to) VALUES ($1, $2, $3, 'referral', current_date, current_date - 1)",
+        [tenantA, contactA, additionalContact],
+      );
+    } finally {
+      await connection.query("ROLLBACK");
+      connection.release();
+    }
+  });
+});

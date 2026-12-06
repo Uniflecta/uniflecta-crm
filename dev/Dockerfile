@@ -1,4 +1,4 @@
-FROM postgres:latest
+FROM postgres:19
 
 EXPOSE 5432
 
