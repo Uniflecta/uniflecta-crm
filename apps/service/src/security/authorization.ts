@@ -15,12 +15,59 @@ export type AuthorizationAction =
   | "accounts:restore"
   | "accounts:delete"
   | "relationships:read"
-  | "relationships:write";
+  | "relationships:write"
+  | "leads:create"
+  | "leads:read"
+  | "leads:update"
+  | "leads:archive"
+  | "leads:restore"
+  | "leads:delete"
+  | "leads:assign"
+  | "leads:convert"
+  | "opportunities:create"
+  | "opportunities:read"
+  | "opportunities:update"
+  | "opportunities:archive"
+  | "opportunities:restore"
+  | "opportunities:delete"
+  | "opportunities:transition"
+  | "pipelines:read"
+  | "pipelines:manage"
+  | "catalogue:read"
+  | "catalogue:manage"
+  | "quotes:read"
+  | "quotes:manage"
+  | "forecasts:read"
+  | "forecasts:manage";
+
+export type M02AuthorizationResourceType =
+  | "lead"
+  | "opportunity"
+  | "pipeline"
+  | "catalogue"
+  | "quote"
+  | "assignment"
+  | "forecast";
+
+export type AuthorizationAttributeValue =
+  | string
+  | number
+  | boolean
+  | null
+  | readonly (string | number | boolean | null)[];
 
 export interface AuthorizationResource {
-  readonly objectType: "contact" | "account" | "relationship";
+  readonly objectType:
+    | "contact"
+    | "account"
+    | "relationship"
+    | M02AuthorizationResourceType;
   readonly recordId?: string;
   readonly fieldName?: string;
+  /** Derived from trusted ActorContext, never from request input. */
+  readonly tenantId?: string;
+  /** Values must be loaded/derived by the owning service, not copied from input. */
+  readonly attributes?: Readonly<Record<string, AuthorizationAttributeValue>>;
 }
 
 export interface AuthorizationPolicy {
@@ -64,4 +111,47 @@ export async function requireAuthorization(
   if (!allowed) {
     throw new AuthorizationDeniedError();
   }
+}
+
+/**
+ * Creates an M02 policy resource whose tenant is bound to the verified actor.
+ * The caller may supply only owner-resolved attributes and identifiers; this
+ * input intentionally has no tenant field to accidentally trust request data.
+ */
+export function createM02AuthorizationResource(
+  actor: ActorContext,
+  objectType: M02AuthorizationResourceType,
+  details: {
+    readonly recordId?: string;
+    readonly fieldName?: string;
+    readonly attributes?: Readonly<Record<string, AuthorizationAttributeValue>>;
+  } = {},
+): AuthorizationResource {
+  return Object.freeze({
+    objectType,
+    tenantId: actor.tenantId,
+    ...(details.recordId === undefined ? {} : { recordId: details.recordId }),
+    ...(details.fieldName === undefined ? {} : { fieldName: details.fieldName }),
+    ...(details.attributes === undefined ? {} : { attributes: Object.freeze({ ...details.attributes }) }),
+  });
+}
+
+/** Central M09 authorization entry point for M02 owning-service operations. */
+export async function requireM02Authorization(
+  actor: ActorContext,
+  policy: AuthorizationPolicy,
+  action: AuthorizationAction,
+  objectType: M02AuthorizationResourceType,
+  details: {
+    readonly recordId?: string;
+    readonly fieldName?: string;
+    readonly attributes?: Readonly<Record<string, AuthorizationAttributeValue>>;
+  } = {},
+): Promise<void> {
+  await requireAuthorization(
+    actor,
+    policy,
+    action,
+    createM02AuthorizationResource(actor, objectType, details),
+  );
 }

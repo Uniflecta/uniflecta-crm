@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   denyAllAuthorization,
   requireAuthorization,
+  requireM02Authorization,
+  type AuthorizationPolicy,
 } from "./security/authorization.js";
 import { createApplication } from "./server.js";
 import type {
@@ -58,6 +60,22 @@ const tenantRoutes: FastifyPluginAsync = async (app) => {
 const operationContextRoutes: FastifyPluginAsync = async (app) => {
   app.get("/operation-context", async (request) => request.operationContext);
 };
+
+function createM02ProbeRoutes(policy: AuthorizationPolicy): FastifyPluginAsync {
+  return async (app) => {
+    app.get("/m02/probe", async (request) => {
+      if (!request.actorContext) throw new Error("Actor context missing");
+      await requireM02Authorization(
+        request.actorContext,
+        policy,
+        "leads:read",
+        "lead",
+        { recordId: "lead-1", attributes: { ownerId: actorId } },
+      );
+      return { allowed: true };
+    });
+  };
+}
 
 const validationRoutes: FastifyPluginAsync = async (app) => {
   app.post(
@@ -255,5 +273,79 @@ describe("createApplication", () => {
         logger: false,
       }),
     ).not.toThrow();
+  });
+
+  it("keeps M02 routes unavailable unless identity, membership, and policy are explicitly ready", async () => {
+    const readinessCases = [
+      undefined,
+      {
+        identityProviderConfigured: false,
+        activeMembershipResolverConfigured: true,
+        authorizationPolicyConfigured: true,
+      },
+      {
+        identityProviderConfigured: true,
+        activeMembershipResolverConfigured: false,
+        authorizationPolicyConfigured: true,
+      },
+      {
+        identityProviderConfigured: true,
+        activeMembershipResolverConfigured: true,
+        authorizationPolicyConfigured: false,
+      },
+    ] as const;
+
+    for (const m02Readiness of readinessCases) {
+      const app = createApplication({
+        database: { ping: async () => undefined, close: async () => undefined },
+        security: { ...securityDependencies(), ...(m02Readiness ? { m02Readiness } : {}) },
+        m02Routes: createM02ProbeRoutes(denyAllAuthorization),
+        logger: false,
+      });
+
+      const response = await app.inject({ method: "GET", url: "/m02/probe" });
+      expect(response.statusCode).toBe(404);
+      await app.close();
+    }
+  });
+
+  it("registers M02 routes only behind trusted tenant context and central policy", async () => {
+    const isAllowed = vi.fn(async () => true);
+    const policy: AuthorizationPolicy = { isAllowed };
+    const security = {
+      ...securityDependencies(),
+      authorization: policy,
+      m02Readiness: {
+        identityProviderConfigured: true,
+        activeMembershipResolverConfigured: true,
+        authorizationPolicyConfigured: true,
+      },
+    };
+    const app = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security,
+      m02Routes: createM02ProbeRoutes(policy),
+      logger: false,
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/m02/probe",
+      headers: { "x-tenant-id": tenantId },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ allowed: true });
+    expect(isAllowed).toHaveBeenCalledWith(
+      expect.objectContaining({ actorId, membershipId, tenantId }),
+      "leads:read",
+      expect.objectContaining({
+        objectType: "lead",
+        recordId: "lead-1",
+        tenantId,
+        attributes: { ownerId: actorId },
+      }),
+    );
+    await app.close();
   });
 });

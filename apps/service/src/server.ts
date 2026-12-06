@@ -24,6 +24,16 @@ export interface ServerSecurityDependencies {
   readonly identityProvider: IdentityProvider;
   readonly membershipResolver: TenantMembershipResolver;
   readonly authorization: AuthorizationPolicy;
+  /**
+   * Explicit composition-root assertion. M02 routes remain absent unless all
+   * production M09 adapter classes are actually configured; object presence
+   * alone is not evidence because deny-all placeholders are valid objects.
+   */
+  readonly m02Readiness?: {
+    readonly identityProviderConfigured: boolean;
+    readonly activeMembershipResolverConfigured: boolean;
+    readonly authorizationPolicyConfigured: boolean;
+  };
   readonly allowTestIdentityHeader?: boolean;
 }
 
@@ -31,6 +41,7 @@ export interface ApplicationOptions {
   readonly database: Pick<ServiceDatabase, "ping" | "close">;
   readonly security: ServerSecurityDependencies;
   readonly tenantRoutes?: FastifyPluginAsync;
+  readonly m02Routes?: FastifyPluginAsync;
   readonly logger?: boolean;
 }
 
@@ -128,7 +139,7 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
     },
   );
 
-  if (options.tenantRoutes) {
+  const registerTenantRoutes = (routes: FastifyPluginAsync) => {
     app.register(async (secured) => {
       secured.addHook("preHandler", async (request) => {
         request.actorContext = await resolveActorContext(
@@ -153,8 +164,22 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
           request.actorContext,
         );
       });
-      await secured.register(options.tenantRoutes!);
+      await secured.register(routes);
     });
+  };
+
+  if (options.tenantRoutes) {
+    registerTenantRoutes(options.tenantRoutes);
+  }
+
+  const m02Readiness = options.security.m02Readiness;
+  if (
+    options.m02Routes &&
+    m02Readiness?.identityProviderConfigured === true &&
+    m02Readiness.activeMembershipResolverConfigured === true &&
+    m02Readiness.authorizationPolicyConfigured === true
+  ) {
+    registerTenantRoutes(options.m02Routes);
   }
 
   app.setNotFoundHandler((_request, reply) =>
