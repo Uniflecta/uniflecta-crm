@@ -33,7 +33,7 @@ describe("resolveActorContext", () => {
         { authenticate },
         { resolveMembership },
       ),
-    ).rejects.toMatchObject({ code: "TENANT_REQUIRED", statusCode: 400 });
+    ).rejects.toMatchObject({ code: "TENANT_SELECTION_INVALID", statusCode: 400 });
     expect(authenticate).not.toHaveBeenCalled();
     expect(resolveMembership).not.toHaveBeenCalled();
   });
@@ -93,6 +93,25 @@ describe("resolveActorContext", () => {
 
     await expect(
       resolveActorContext(request, identityProvider, membershipResolver),
-    ).rejects.toBeInstanceOf(RequestContextError);
+    ).rejects.toMatchObject({ code: "TENANT_ACCESS_DENIED", statusCode: 403 });
+  });
+
+  it("maps identity and membership adapter failures to a generic dependency error", async () => {
+    const request = makeRequest(tenantId);
+    await expect(resolveActorContext(request, {
+      authenticate: async () => { throw new Error("provider payload and secret"); },
+    }, {
+      resolveMembership: async () => null,
+    })).rejects.toMatchObject({
+      code: "DEPENDENCY_UNAVAILABLE",
+      statusCode: 503,
+      message: "The request could not be completed.",
+    });
+
+    await expect(resolveActorContext(request, {
+      authenticate: async () => ({ subjectId }),
+    }, {
+      resolveMembership: async () => { throw new Error("database details"); },
+    })).rejects.toMatchObject({ code: "DEPENDENCY_UNAVAILABLE", statusCode: 503 });
   });
 });

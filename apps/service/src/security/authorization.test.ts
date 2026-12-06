@@ -30,4 +30,14 @@ describe("authorization boundary", () => {
     ).resolves.toBeUndefined();
     expect(isAllowed).toHaveBeenCalledWith(actor, "contacts:read", resource);
   });
+
+  it("maps policy adapter failures to a generic dependency error", async () => {
+    await expect(requireAuthorization(actor, {
+      isAllowed: async () => { throw new Error("sensitive policy internals"); },
+    }, "contacts:read")).rejects.toMatchObject({
+      statusCode: 503,
+      code: "DEPENDENCY_UNAVAILABLE",
+      message: "The request could not be completed.",
+    });
+  });
 });

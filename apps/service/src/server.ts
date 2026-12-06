@@ -11,6 +11,7 @@ import {
   AuthorizationDeniedError,
   type AuthorizationPolicy,
 } from "./security/authorization.js";
+import { M09SecurityError } from "./security/contracts.js";
 import {
   RequestContextError,
   resolveActorContext,
@@ -78,6 +79,10 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
         error: "The requested operation is not permitted.",
         code: error.code,
       });
+    }
+
+    if (error instanceof M09SecurityError) {
+      return reply.status(error.statusCode).send(error.publicError);
     }
 
     app.log.error(

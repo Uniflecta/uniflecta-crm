@@ -2,21 +2,13 @@ import type { FastifyRequest } from "fastify";
 import { and, eq } from "drizzle-orm";
 import type { ServiceDatabase } from "../persistence/database.js";
 import { actors, tenantMemberships, tenants } from "../persistence/schema.js";
+import { createM09SecurityError, type InternalSecurityReason, type PublicSecurityErrorCode } from "./contracts.js";
+import type { ActorContext, VerifiedIdentity } from "./identity-types.js";
+
+export type { ActorContext, VerifiedIdentity } from "./identity-types.js";
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-export interface VerifiedIdentity {
-  /** Stable subject from a credential already verified by the identity adapter. */
-  readonly subjectId: string;
-}
-
-export interface ActorContext {
-  readonly subjectId: string;
-  readonly actorId: string;
-  readonly tenantId: string;
-  readonly membershipId: string;
-}
 
 export interface IdentityProvider {
   authenticate(request: FastifyRequest): Promise<VerifiedIdentity | null>;
@@ -72,13 +64,27 @@ export class DatabaseTenantMembershipResolver
 
 export class RequestContextError extends Error {
   constructor(
-    readonly statusCode: 400 | 401 | 403,
-    readonly code: "TENANT_REQUIRED" | "UNAUTHENTICATED" | "TENANT_ACCESS_DENIED",
+    readonly statusCode: 400 | 401 | 403 | 409 | 503,
+    readonly code: PublicSecurityErrorCode,
     message: string,
+    readonly reason: InternalSecurityReason,
   ) {
     super(message);
     this.name = "RequestContextError";
   }
+}
+
+/** Use for expected inactive-identity outcomes from a trusted identity adapter. */
+export class InactiveIdentityError extends Error {
+  constructor() {
+    super("The authenticated identity is not active.");
+    this.name = "InactiveIdentityError";
+  }
+}
+
+function contextError(reason: InternalSecurityReason): RequestContextError {
+  const error = createM09SecurityError(reason);
+  return new RequestContextError(error.statusCode, error.code, error.message, reason);
 }
 
 /**
@@ -92,26 +98,31 @@ export async function resolveActorContext(
 ): Promise<ActorContext> {
   const tenantHeader = request.headers["x-tenant-id"];
   if (typeof tenantHeader !== "string" || !UUID_PATTERN.test(tenantHeader)) {
-    throw new RequestContextError(
-      400,
-      "TENANT_REQUIRED",
-      "A valid tenant context is required.",
-    );
+    throw contextError("invalid_tenant_selection");
   }
 
-  const identity = await identityProvider.authenticate(request);
+  let identity: VerifiedIdentity | null;
+  try {
+    identity = await identityProvider.authenticate(request);
+  } catch (error) {
+    if (error instanceof InactiveIdentityError) {
+      throw contextError("identity_inactive");
+    }
+    throw contextError("dependency_unavailable");
+  }
   if (!identity || identity.subjectId.trim() === "") {
-    throw new RequestContextError(
-      401,
-      "UNAUTHENTICATED",
-      "Authentication is required.",
-    );
+    throw contextError("unauthenticated");
   }
 
-  const membership = await membershipResolver.resolveMembership(
-    identity.subjectId,
-    tenantHeader,
-  );
+  let membership: ActorContext | null;
+  try {
+    membership = await membershipResolver.resolveMembership(
+      identity.subjectId,
+      tenantHeader,
+    );
+  } catch {
+    throw contextError("dependency_unavailable");
+  }
   if (
     !membership ||
     membership.subjectId !== identity.subjectId ||
@@ -119,11 +130,7 @@ export async function resolveActorContext(
     !UUID_PATTERN.test(membership.actorId) ||
     !UUID_PATTERN.test(membership.membershipId)
   ) {
-    throw new RequestContextError(
-      403,
-      "TENANT_ACCESS_DENIED",
-      "The authenticated identity is not a member of this tenant.",
-    );
+    throw contextError("membership_inactive");
   }
 
   return Object.freeze({

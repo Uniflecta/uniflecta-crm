@@ -1,4 +1,4 @@
-import type { ActorContext } from "./tenant-context.js";
+import type { ActorContext } from "./identity-types.js";
 
 export interface OperationContext {
   /** Server-generated Fastify request ID; diagnostic correlation only. */

@@ -1,4 +1,5 @@
-import type { ActorContext } from "./tenant-context.js";
+import type { ActorContext } from "./identity-types.js";
+import { createM09SecurityError, type InternalSecurityReason } from "./contracts.js";
 
 export type AuthorizationAction =
   | "contacts:create"
@@ -33,6 +34,7 @@ export interface AuthorizationPolicy {
 export class AuthorizationDeniedError extends Error {
   readonly statusCode = 403;
   readonly code = "FORBIDDEN";
+  readonly reason: InternalSecurityReason = "action_denied";
 
   constructor() {
     super("The requested operation is not permitted.");
@@ -53,7 +55,13 @@ export async function requireAuthorization(
   action: AuthorizationAction,
   resource?: AuthorizationResource,
 ): Promise<void> {
-  if (!(await policy.isAllowed(actor, action, resource))) {
+  let allowed: boolean;
+  try {
+    allowed = await policy.isAllowed(actor, action, resource);
+  } catch {
+    throw createM09SecurityError("dependency_unavailable");
+  }
+  if (!allowed) {
     throw new AuthorizationDeniedError();
   }
 }

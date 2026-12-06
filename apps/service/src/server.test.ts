@@ -212,6 +212,27 @@ describe("createApplication", () => {
     }
   });
 
+  it("returns the stable generic tenant denial for missing membership", async () => {
+    const app = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: securityDependencies({ member: false }),
+      tenantRoutes,
+      logger: false,
+    });
+    const response = await app.inject({
+      method: "GET",
+      url: "/contacts/unknown-record",
+      headers: { "x-tenant-id": tenantId },
+    });
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({
+      error: "The authenticated identity cannot access this tenant.",
+      code: "TENANT_ACCESS_DENIED",
+    });
+    expect(response.body).not.toContain("unknown-record");
+    await app.close();
+  });
+
   it("only permits the test identity adapter in test mode", () => {
     expect(() =>
       createApplication({
