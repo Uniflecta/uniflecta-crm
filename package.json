@@ -1,0 +1,22 @@
+{
+  "name": "uniflecta-crm",
+  "version": "0.0.0",
+  "private": true,
+  "packageManager": "pnpm@10.15.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "dev": "pnpm --parallel --filter @uniflecta-crm/web --filter @uniflecta-crm/service dev",
+    "test": "pnpm -r --filter '!@schemvia/e2e' test",
+    "test:e2e": "pnpm -r --filter '@schemvia/e2e' test",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "dependency-cruiser": "^17.3.7",
+    "typescript": "^5.9.2",
+    "vitest": "^3.2.4"
+  }
+}

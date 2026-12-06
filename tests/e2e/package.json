@@ -1,0 +1,19 @@
+{
+  "name": "@schemvia/e2e",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --env-file-if-exists=../../.env node_modules/@playwright/test/cli.js test",
+    "test:staging": "bash scripts/run-staging.sh",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@clerk/testing": "^2.2.46",
+    "@playwright/test": "^1.55.0",
+    "@schemvia/test-support": "workspace:*",
+    "@types/pg": "^8.15.5",
+    "pg": "^8.16.3",
+    "typescript": "^5.9.2"
+  }
+}
