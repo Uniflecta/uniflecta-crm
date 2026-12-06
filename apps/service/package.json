@@ -19,6 +19,7 @@
     "@sentry/node": "^10.74.0",
     "drizzle-orm": "^0.44.5",
     "fastify": "^5.6.0",
+    "jose": "^6.3.0",
     "pg": "^8.16.3"
   },
   "devDependencies": {

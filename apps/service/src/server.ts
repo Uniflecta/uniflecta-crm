@@ -138,7 +138,11 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
                 async authenticate(testRequest) {
                   const subject = testRequest.headers["x-test-subject-id"];
                   if (typeof subject !== "string") return null;
-                  return { subjectId: subject };
+                  return {
+                    contractVersion: "m09.v1",
+                    issuer: "urn:uniflecta:test-identity",
+                    subjectId: subject,
+                  };
                 },
               }
             : options.security.identityProvider,

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { createOperationContext } from "./operation-context.js";
 
 const actor = {
+  contractVersion: "m09.v1" as const,
+  issuer: "https://identity.example.test",
   subjectId: "verified-subject",
   actorId: "20000000-0000-4000-8000-000000000002",
   tenantId: "10000000-0000-4000-8000-000000000001",

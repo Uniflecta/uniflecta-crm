@@ -124,6 +124,8 @@ describe("evaluateFeatureAvailability", () => {
       sources(),
     );
     const actor: ActorContext = {
+      contractVersion: "m09.v1",
+      issuer: "https://identity.example.test",
       subjectId: "verified-subject",
       actorId: "20000000-0000-4000-8000-000000000002",
       tenantId: tenantA,

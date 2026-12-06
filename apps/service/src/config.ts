@@ -8,6 +8,13 @@ export interface ServiceConfig {
   readonly statementTimeoutMs: number;
   readonly lockTimeoutMs: number;
   readonly allowTestIdentityHeader: boolean;
+  readonly oidc: OidcServiceConfig | null;
+}
+
+export interface OidcServiceConfig {
+  readonly issuer: string;
+  readonly audience: string;
+  readonly jwksUri: string;
 }
 
 export class ConfigurationError extends Error {
@@ -89,6 +96,32 @@ export function parseServiceConfig(
     );
   }
 
+  const oidcIssuer = values.OIDC_ISSUER?.trim();
+  const oidcAudience = values.OIDC_AUDIENCE?.trim();
+  const oidcJwksUri = values.OIDC_JWKS_URI?.trim();
+  const oidcValues = [oidcIssuer, oidcAudience, oidcJwksUri];
+  const oidcConfigured = oidcValues.some(Boolean);
+  if (oidcConfigured && !oidcValues.every(Boolean)) {
+    throw new ConfigurationError(
+      "OIDC_ISSUER, OIDC_AUDIENCE, and OIDC_JWKS_URI must be configured together.",
+    );
+  }
+  if (isProduction && !oidcConfigured) {
+    throw new ConfigurationError(
+      "OIDC_ISSUER, OIDC_AUDIENCE, and OIDC_JWKS_URI must be configured in production.",
+    );
+  }
+  const oidc = oidcConfigured
+    ? {
+        issuer: validateOidcUrl(oidcIssuer!, "OIDC_ISSUER", environment),
+        audience: oidcAudience!,
+        jwksUri: validateOidcUrl(oidcJwksUri!, "OIDC_JWKS_URI", environment),
+      }
+    : null;
+  if (oidc && oidc.audience.length > 512) {
+    throw new ConfigurationError("OIDC_AUDIENCE must not exceed 512 characters.");
+  }
+
   return {
     environment,
     databaseUrl,
@@ -99,7 +132,36 @@ export function parseServiceConfig(
     statementTimeoutMs,
     lockTimeoutMs,
     allowTestIdentityHeader,
+    oidc,
   };
+}
+
+function validateOidcUrl(
+  rawValue: string,
+  name: "OIDC_ISSUER" | "OIDC_JWKS_URI",
+  environment: ServiceConfig["environment"],
+): string {
+  let url: URL;
+  try {
+    url = new URL(rawValue);
+  } catch {
+    throw new ConfigurationError(`${name} must be a valid URL.`);
+  }
+  const localHttpAllowed = environment !== "production" &&
+    url.protocol === "http:" &&
+    ["localhost", "127.0.0.1", "::1"].includes(url.hostname);
+  if (url.protocol !== "https:" && !localHttpAllowed) {
+    throw new ConfigurationError(`${name} must use HTTPS.`);
+  }
+  if (url.username || url.password || url.hash) {
+    throw new ConfigurationError(`${name} must not contain credentials or a fragment.`);
+  }
+  if (name === "OIDC_ISSUER" && url.search) {
+    throw new ConfigurationError("OIDC_ISSUER must not contain a query string.");
+  }
+  // The issuer claim is compared as an exact identifier; preserve the operator's
+  // configured trailing slash rather than silently canonicalizing it.
+  return rawValue;
 }
 
 function parseEnvironment(

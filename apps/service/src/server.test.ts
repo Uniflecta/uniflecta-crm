@@ -21,14 +21,18 @@ function securityDependencies(
 ) {
   const identityProvider: IdentityProvider = {
     authenticate: async () =>
-      options.authenticated === false ? null : { subjectId },
+      options.authenticated === false
+        ? null
+        : { contractVersion: "m09.v1", issuer: "https://idp.example.test", subjectId },
   };
   const membershipResolver: TenantMembershipResolver = {
-    resolveMembership: async (resolvedSubject, resolvedTenant) =>
+    resolveMembership: async (identity, resolvedTenant) =>
       options.member === false
         ? null
         : {
-            subjectId: resolvedSubject,
+          contractVersion: "m09.v1",
+          issuer: identity.issuer,
+            subjectId: identity.subjectId,
             actorId,
             tenantId: resolvedTenant,
             membershipId,
@@ -187,7 +191,14 @@ describe("createApplication", () => {
     expect(response.statusCode).toBe(200);
     expect(operationContext).toMatchObject({
       requestId: expect.any(String),
-      actor: { subjectId, actorId, tenantId, membershipId },
+      actor: {
+        contractVersion: "m09.v1",
+        subjectId,
+        actorId,
+        tenantId,
+        membershipId,
+        issuer: "https://idp.example.test",
+      },
     });
     expect(operationContext.requestId).not.toBe("x-tenant-id");
     await app.close();

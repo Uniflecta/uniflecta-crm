@@ -17,6 +17,7 @@ describe("parseServiceConfig", () => {
       statementTimeoutMs: 30_000,
       lockTimeoutMs: 5_000,
       allowTestIdentityHeader: false,
+      oidc: null,
     });
 
     expect(
@@ -93,5 +94,29 @@ describe("parseServiceConfig", () => {
         message: expect.stringMatching(expected),
       }),
     );
+  });
+
+  it("parses a complete pinned OIDC issuer, audience, and JWKS endpoint", () => {
+    expect(parseServiceConfig({
+      ...validEnvironment,
+      OIDC_ISSUER: "https://identity.example.test/",
+      OIDC_AUDIENCE: "uniflecta-service",
+      OIDC_JWKS_URI: "https://identity.example.test/keys",
+    }).oidc).toEqual({
+      issuer: "https://identity.example.test/",
+      audience: "uniflecta-service",
+      jwksUri: "https://identity.example.test/keys",
+    });
+  });
+
+  it.each([
+    [{ OIDC_ISSUER: "https://identity.example.test" }, /configured together/],
+    [{ OIDC_ISSUER: "https://identity.example.test?tenant=unsafe", OIDC_AUDIENCE: "service", OIDC_JWKS_URI: "https://identity.example.test/keys" }, /query string/],
+    [{ OIDC_ISSUER: "http://identity.example.test", OIDC_AUDIENCE: "service", OIDC_JWKS_URI: "https://identity.example.test/keys" }, /OIDC_ISSUER must use HTTPS/],
+    [{ OIDC_ISSUER: "https://user:pass@identity.example.test", OIDC_AUDIENCE: "service", OIDC_JWKS_URI: "https://identity.example.test/keys" }, /credentials or a fragment/],
+    [{ NODE_ENV: "production", HOST: "0.0.0.0", PORT: "3001", OIDC_ISSUER: "https://identity.example.test", OIDC_AUDIENCE: "service" }, /configured together/],
+    [{ NODE_ENV: "production", HOST: "0.0.0.0", PORT: "3001" }, /must be configured in production/],
+  ])("rejects incomplete or unsafe OIDC config %#", (oidcValues, expected) => {
+    expect(() => parseServiceConfig({ ...validEnvironment, ...oidcValues })).toThrow(expected);
   });
 });

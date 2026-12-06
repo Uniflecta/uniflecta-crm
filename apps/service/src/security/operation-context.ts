@@ -23,10 +23,14 @@ export function createOperationContext(
 
   const verifiedActor = actor
     ? Object.freeze({
+        contractVersion: actor.contractVersion,
         subjectId: actor.subjectId,
+        issuer: actor.issuer,
         actorId: actor.actorId,
         tenantId: actor.tenantId,
         membershipId: actor.membershipId,
+        ...(actor.authenticatedAt ? { authenticatedAt: actor.authenticatedAt } : {}),
+        ...(actor.assurance ? { assurance: actor.assurance } : {}),
       })
     : null;
 

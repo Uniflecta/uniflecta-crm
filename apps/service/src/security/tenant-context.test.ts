@@ -11,6 +11,7 @@ const tenantId = "10000000-0000-4000-8000-000000000001";
 const actorId = "20000000-0000-4000-8000-000000000002";
 const membershipId = "30000000-0000-4000-8000-000000000003";
 const subjectId = "identity-subject-17";
+const identity = { contractVersion: "m09.v1" as const, issuer: "https://idp.example.test", subjectId };
 
 function makeRequest(
   tenantHeader: string | string[] | undefined,
@@ -23,7 +24,7 @@ function makeRequest(
 
 describe("resolveActorContext", () => {
   it("requires a scalar, valid tenant selector", async () => {
-    const authenticate = vi.fn(async () => ({ subjectId }));
+    const authenticate = vi.fn(async () => identity);
     const resolveMembership = vi.fn(async () => null);
     const request = makeRequest([tenantId, tenantId]);
 
@@ -56,11 +57,13 @@ describe("resolveActorContext", () => {
   it("requires a matching tenant membership and returns a frozen context", async () => {
     const request = makeRequest(tenantId);
     const identityProvider: IdentityProvider = {
-      authenticate: async () => ({ subjectId }),
+      authenticate: async () => identity,
     };
     const membershipResolver: TenantMembershipResolver = {
-      resolveMembership: async (resolvedSubject, resolvedTenant) => ({
-        subjectId: resolvedSubject,
+      resolveMembership: async (resolvedIdentity, resolvedTenant) => ({
+        contractVersion: "m09.v1",
+        issuer: resolvedIdentity.issuer,
+        subjectId: resolvedIdentity.subjectId,
         actorId,
         tenantId: resolvedTenant,
         membershipId,
@@ -73,17 +76,26 @@ describe("resolveActorContext", () => {
       membershipResolver,
     );
 
-    expect(context).toEqual({ subjectId, actorId, tenantId, membershipId });
+    expect(context).toEqual({
+      contractVersion: "m09.v1",
+      issuer: identity.issuer,
+      subjectId,
+      actorId,
+      tenantId,
+      membershipId,
+    });
     expect(Object.isFrozen(context)).toBe(true);
   });
 
   it("denies absent, mismatched, or malformed membership results", async () => {
     const request = makeRequest(tenantId);
     const identityProvider: IdentityProvider = {
-      authenticate: async () => ({ subjectId }),
+      authenticate: async () => identity,
     };
     const membershipResolver: TenantMembershipResolver = {
       resolveMembership: async () => ({
+        contractVersion: "m09.v1",
+        issuer: "https://different-idp.example.test",
         subjectId,
         actorId,
         tenantId: "40000000-0000-4000-8000-000000000004",
@@ -94,6 +106,21 @@ describe("resolveActorContext", () => {
     await expect(
       resolveActorContext(request, identityProvider, membershipResolver),
     ).rejects.toMatchObject({ code: "TENANT_ACCESS_DENIED", statusCode: 403 });
+  });
+
+  it("rejects malformed or wrong-version identities before membership resolution", async () => {
+    const resolveMembership = vi.fn(async () => null);
+    await expect(resolveActorContext(makeRequest(tenantId), {
+      authenticate: async () => ({
+        contractVersion: "m09.v0" as "m09.v1",
+        issuer: "https://idp.example.test",
+        subjectId,
+      }),
+    }, { resolveMembership })).rejects.toMatchObject({
+      code: "UNAUTHENTICATED",
+      statusCode: 401,
+    });
+    expect(resolveMembership).not.toHaveBeenCalled();
   });
 
   it("maps identity and membership adapter failures to a generic dependency error", async () => {
@@ -109,7 +136,7 @@ describe("resolveActorContext", () => {
     });
 
     await expect(resolveActorContext(request, {
-      authenticate: async () => ({ subjectId }),
+      authenticate: async () => identity,
     }, {
       resolveMembership: async () => { throw new Error("database details"); },
     })).rejects.toMatchObject({ code: "DEPENDENCY_UNAVAILABLE", statusCode: 503 });

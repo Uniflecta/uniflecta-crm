@@ -183,6 +183,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
       statementTimeoutMs: 30_000,
       lockTimeoutMs: 5_000,
       allowTestIdentityHeader: false,
+      oidc: null,
     };
     const database = createDatabase(config);
     const context = createOperationContext("transaction-integration-test");

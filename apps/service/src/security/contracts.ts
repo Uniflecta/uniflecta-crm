@@ -15,7 +15,7 @@ export const AuthenticationPrincipalSchema = Type.Object(
     contractVersion,
     issuer: Type.String({ minLength: 1, maxLength: 2048 }),
     subjectId: identifier,
-    authenticatedAt: timestamp,
+    authenticatedAt: Type.Optional(timestamp),
     assurance: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
   },
   noAdditionalProperties,
@@ -69,11 +69,14 @@ export type EffectiveMembership = Static<typeof EffectiveMembershipSchema>;
 export const EffectiveActorContextSchema = Type.Object(
   {
     contractVersion,
+    issuer: Type.String({ minLength: 1, maxLength: 2048 }),
     subjectId: identifier,
     actorId: uuid,
     tenantId: uuid,
     membershipId: uuid,
     membershipVersion: Type.Optional(Type.Integer({ minimum: 0 })),
+    authenticatedAt: Type.Optional(timestamp),
+    assurance: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
   },
   noAdditionalProperties,
 );
