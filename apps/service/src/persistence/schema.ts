@@ -18,10 +18,14 @@ export const tenants = pgTable("tenants", {
   id: uuid("id").defaultRandom().primaryKey(),
   name: text("name").notNull(),
   status: text("status").notNull().default("active"),
+  authorizationVersion: integer("authorization_version").notNull().default(1),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
     .defaultNow(),
-});
+}, (table) => [
+  check("tenants_status_ck", sql`${table.status} IN ('active', 'suspended', 'deactivated')`),
+  check("tenants_authorization_version_positive_ck", sql`${table.authorizationVersion} > 0`),
+]);
 
 export const actors = pgTable(
   "actors",
@@ -30,11 +34,15 @@ export const actors = pgTable(
     subjectId: text("subject_id").notNull(),
     displayName: text("display_name"),
     status: text("status").notNull().default("active"),
+    securityVersion: integer("security_version").notNull().default(1),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
   },
-  (table) => [uniqueIndex("actors_subject_id_uq").on(table.subjectId)],
+  (table) => [
+    check("actors_status_ck", sql`${table.status} IN ('active', 'suspended', 'deactivated')`),
+    check("actors_security_version_positive_ck", sql`${table.securityVersion} > 0`),
+  ],
 );
 
 export const tenantMemberships = pgTable(
@@ -48,6 +56,11 @@ export const tenantMemberships = pgTable(
       .notNull()
       .references(() => actors.id),
     status: text("status").notNull().default("active"),
+    effectiveFrom: timestamp("effective_from", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    effectiveUntil: timestamp("effective_until", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -62,6 +75,250 @@ export const tenantMemberships = pgTable(
       table.actorId,
     ),
     index("tenant_memberships_actor_idx").on(table.actorId, table.status),
+    check("tenant_memberships_status_ck", sql`${table.status} IN ('invited', 'active', 'suspended', 'expired', 'revoked')`),
+    check("tenant_memberships_effective_period_ck", sql`${table.effectiveUntil} IS NULL OR ${table.effectiveUntil} > ${table.effectiveFrom}`),
+    check("tenant_memberships_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/** External identity mapping; issuer+subject are immutable identity keys. */
+export const identityProviderLinks = pgTable(
+  "identity_provider_links",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    actorId: uuid("actor_id").notNull().references(() => actors.id),
+    issuer: text("issuer").notNull(),
+    subject: text("subject").notNull(),
+    status: text("status").notNull().default("active"),
+    linkedAt: timestamp("linked_at", { withTimezone: true }).notNull().defaultNow(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (table) => [
+    uniqueIndex("identity_provider_links_issuer_subject_uq").on(table.issuer, table.subject),
+    index("identity_provider_links_actor_idx").on(table.actorId, table.status),
+    check("identity_provider_links_status_ck", sql`${table.status} IN ('active', 'revoked')`),
+    check("identity_provider_links_issuer_nonempty_ck", sql`length(trim(${table.issuer})) > 0`),
+    check("identity_provider_links_subject_nonempty_ck", sql`length(trim(${table.subject})) > 0`),
+    check("identity_provider_links_revoked_consistency_ck", sql`(${table.status} = 'revoked') = (${table.revokedAt} IS NOT NULL)`),
+  ],
+);
+
+export const authorizationRoles = pgTable(
+  "authorization_roles",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull().references(() => tenants.id),
+    roleKey: text("role_key").notNull(),
+    name: text("name").notNull(),
+    description: text("description"),
+    isSystem: boolean("is_system").notNull().default(false),
+    status: text("status").notNull().default("active"),
+    version: integer("version").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("authorization_roles_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("authorization_roles_scope_key_uq").on(table.tenantId, table.roleKey),
+    check("authorization_roles_status_ck", sql`${table.status} IN ('active', 'retired')`),
+    check("authorization_roles_version_positive_ck", sql`${table.version} > 0`),
+    check("authorization_roles_key_nonempty_ck", sql`length(trim(${table.roleKey})) > 0 AND length(trim(${table.name})) > 0`),
+  ],
+);
+
+export const authorizationPermissions = pgTable(
+  "authorization_permissions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    permissionKey: text("permission_key").notNull(),
+    description: text("description"),
+    status: text("status").notNull().default("active"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("authorization_permissions_key_uq").on(table.permissionKey),
+    check("authorization_permissions_status_ck", sql`${table.status} IN ('active', 'retired')`),
+    check("authorization_permissions_key_nonempty_ck", sql`length(trim(${table.permissionKey})) > 0`),
+  ],
+);
+
+export const rolePermissions = pgTable(
+  "role_permissions",
+  {
+    tenantId: uuid("tenant_id").notNull(),
+    roleId: uuid("role_id").notNull(),
+    permissionId: uuid("permission_id").notNull().references(() => authorizationPermissions.id),
+    effect: text("effect").notNull().default("allow"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("role_permissions_pk").on(table.tenantId, table.roleId, table.permissionId),
+    foreignKey({ name: "role_permissions_role_fk", columns: [table.tenantId, table.roleId], foreignColumns: [authorizationRoles.tenantId, authorizationRoles.id] }),
+    check("role_permissions_effect_ck", sql`${table.effect} IN ('allow', 'deny')`),
+  ],
+);
+
+export const roleInheritance = pgTable(
+  "role_inheritance",
+  {
+    tenantId: uuid("tenant_id").notNull(),
+    roleId: uuid("role_id").notNull(),
+    inheritedRoleId: uuid("inherited_role_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("role_inheritance_pk").on(table.tenantId, table.roleId, table.inheritedRoleId),
+    foreignKey({ name: "role_inheritance_role_fk", columns: [table.tenantId, table.roleId], foreignColumns: [authorizationRoles.tenantId, authorizationRoles.id] }),
+    foreignKey({ name: "role_inheritance_inherited_role_fk", columns: [table.tenantId, table.inheritedRoleId], foreignColumns: [authorizationRoles.tenantId, authorizationRoles.id] }),
+    check("role_inheritance_not_self_ck", sql`${table.roleId} <> ${table.inheritedRoleId}`),
+  ],
+);
+
+export const membershipRoleAssignments = pgTable(
+  "membership_role_assignments",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    membershipId: uuid("membership_id").notNull(),
+    roleId: uuid("role_id").notNull(),
+    status: text("status").notNull().default("active"),
+    effectiveFrom: timestamp("effective_from", { withTimezone: true }).notNull().defaultNow(),
+    effectiveUntil: timestamp("effective_until", { withTimezone: true }),
+    grantedByActorId: uuid("granted_by_actor_id"),
+    version: integer("version").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("membership_role_assignments_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("membership_role_assignments_active_uq").on(table.tenantId, table.membershipId, table.roleId).where(sql`${table.status} = 'active'`),
+    foreignKey({ name: "membership_role_assignments_membership_fk", columns: [table.tenantId, table.membershipId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.id] }),
+    foreignKey({ name: "membership_role_assignments_role_fk", columns: [table.tenantId, table.roleId], foreignColumns: [authorizationRoles.tenantId, authorizationRoles.id] }),
+    foreignKey({ name: "membership_role_assignments_grantor_fk", columns: [table.tenantId, table.grantedByActorId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId] }),
+    check("membership_role_assignments_status_ck", sql`${table.status} IN ('active', 'revoked', 'expired')`),
+    check("membership_role_assignments_period_ck", sql`${table.effectiveUntil} IS NULL OR ${table.effectiveUntil} > ${table.effectiveFrom}`),
+    check("membership_role_assignments_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+export const authorizationPolicies = pgTable(
+  "authorization_policies",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    policyKey: text("policy_key").notNull(),
+    status: text("status").notNull().default("draft"),
+    currentRevision: integer("current_revision").notNull().default(1),
+    version: integer("version").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("authorization_policies_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("authorization_policies_tenant_key_uq").on(table.tenantId, table.policyKey),
+    foreignKey({ name: "authorization_policies_tenant_fk", columns: [table.tenantId], foreignColumns: [tenants.id] }),
+    check("authorization_policies_status_ck", sql`${table.status} IN ('draft', 'published', 'retired')`),
+    check("authorization_policies_revision_positive_ck", sql`${table.currentRevision} > 0 AND ${table.version} > 0`),
+    check("authorization_policies_key_nonempty_ck", sql`length(trim(${table.policyKey})) > 0`),
+  ],
+);
+
+export const policyRevisions = pgTable(
+  "policy_revisions",
+  {
+    tenantId: uuid("tenant_id").notNull(),
+    policyId: uuid("policy_id").notNull(),
+    revision: integer("revision").notNull(),
+    definition: jsonb("definition").$type<Record<string, unknown>>().notNull(),
+    status: text("status").notNull().default("draft"),
+    createdByActorId: uuid("created_by_actor_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    publishedAt: timestamp("published_at", { withTimezone: true }),
+  },
+  (table) => [
+    check("policy_revisions_definition_object_ck", sql`jsonb_typeof(${table.definition}) = 'object'`),
+    uniqueIndex("policy_revisions_pk").on(table.tenantId, table.policyId, table.revision),
+    foreignKey({ name: "policy_revisions_policy_fk", columns: [table.tenantId, table.policyId], foreignColumns: [authorizationPolicies.tenantId, authorizationPolicies.id] }),
+    foreignKey({ name: "policy_revisions_actor_fk", columns: [table.tenantId, table.createdByActorId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId] }),
+    check("policy_revisions_status_ck", sql`${table.status} IN ('draft', 'published', 'superseded')`),
+    check("policy_revisions_number_positive_ck", sql`${table.revision} > 0`),
+    check("policy_revisions_published_consistency_ck", sql`(${table.status} = 'draft') = (${table.publishedAt} IS NULL)`),
+  ],
+);
+
+export const accessGrants = pgTable(
+  "access_grants",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    membershipId: uuid("membership_id").notNull(),
+    resourceType: text("resource_type").notNull(),
+    resourceId: text("resource_id"),
+    action: text("action").notNull(),
+    status: text("status").notNull().default("active"),
+    effectiveFrom: timestamp("effective_from", { withTimezone: true }).notNull().defaultNow(),
+    effectiveUntil: timestamp("effective_until", { withTimezone: true }),
+    grantedByActorId: uuid("granted_by_actor_id"),
+    version: integer("version").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("access_grants_tenant_id_id_uq").on(table.tenantId, table.id),
+    foreignKey({ name: "access_grants_membership_fk", columns: [table.tenantId, table.membershipId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.id] }),
+    foreignKey({ name: "access_grants_grantor_fk", columns: [table.tenantId, table.grantedByActorId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId] }),
+    index("access_grants_lookup_idx").on(table.tenantId, table.membershipId, table.status, table.effectiveUntil),
+    check("access_grants_status_ck", sql`${table.status} IN ('active', 'revoked', 'expired')`),
+    check("access_grants_period_ck", sql`${table.effectiveUntil} IS NULL OR ${table.effectiveUntil} > ${table.effectiveFrom}`),
+    check("access_grants_version_positive_ck", sql`${table.version} > 0`),
+    check("access_grants_identifiers_nonempty_ck", sql`length(trim(${table.resourceType})) > 0 AND length(trim(${table.action})) > 0`),
+  ],
+);
+
+export const securitySessions = pgTable(
+  "security_sessions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    actorId: uuid("actor_id").notNull().references(() => actors.id),
+    issuer: text("issuer").notNull(),
+    providerSessionReference: text("provider_session_reference"),
+    status: text("status").notNull().default("active"),
+    issuedAt: timestamp("issued_at", { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+  },
+  (table) => [
+    index("security_sessions_actor_status_idx").on(table.actorId, table.status),
+    uniqueIndex("security_sessions_provider_reference_uq").on(table.issuer, table.providerSessionReference).where(sql`${table.providerSessionReference} IS NOT NULL`),
+    check("security_sessions_status_ck", sql`${table.status} IN ('active', 'revoked', 'expired')`),
+    check("security_sessions_expiry_ck", sql`${table.expiresAt} > ${table.issuedAt}`),
+    check("security_sessions_revoked_consistency_ck", sql`(${table.status} = 'revoked') = (${table.revokedAt} IS NOT NULL)`),
+    check("security_sessions_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+export const serviceIdentities = pgTable(
+  "service_identities",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    actorId: uuid("actor_id").notNull(),
+    identityKey: text("identity_key").notNull(),
+    issuer: text("issuer").notNull(),
+    status: text("status").notNull().default("active"),
+    scopes: jsonb("scopes").$type<string[]>().notNull().default([]),
+    version: integer("version").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (table) => [
+    uniqueIndex("service_identities_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("service_identities_tenant_key_uq").on(table.tenantId, table.identityKey),
+    foreignKey({ name: "service_identities_membership_fk", columns: [table.tenantId, table.actorId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId] }),
+    check("service_identities_status_ck", sql`${table.status} IN ('active', 'revoked')`),
+    check("service_identities_version_positive_ck", sql`${table.version} > 0`),
+    check("service_identities_revoked_consistency_ck", sql`(${table.status} = 'revoked') = (${table.revokedAt} IS NOT NULL)`),
+    check("service_identities_key_nonempty_ck", sql`length(trim(${table.identityKey})) > 0 AND length(trim(${table.issuer})) > 0`),
+    check("service_identities_scopes_array_ck", sql`jsonb_typeof(${table.scopes}) = 'array'`),
   ],
 );
 
@@ -81,6 +338,7 @@ export const teams = pgTable(
   (table) => [
     uniqueIndex("teams_tenant_id_id_uq").on(table.tenantId, table.id),
     uniqueIndex("teams_tenant_name_uq").on(table.tenantId, table.name),
+    check("teams_status_ck", sql`${table.status} IN ('active', 'retired')`),
   ],
 );
 
@@ -110,6 +368,7 @@ export const businessUnits = pgTable(
       "business_units_not_own_parent_ck",
       sql`${table.parentBusinessUnitId} IS NULL OR ${table.parentBusinessUnitId} <> ${table.id}`,
     ),
+    check("business_units_status_ck", sql`${table.status} IN ('active', 'retired')`),
   ],
 );
 
@@ -119,6 +378,12 @@ export const teamMemberships = pgTable(
     tenantId: uuid("tenant_id").notNull(),
     teamId: uuid("team_id").notNull(),
     actorId: uuid("actor_id").notNull(),
+    status: text("status").notNull().default("active"),
+    effectiveFrom: timestamp("effective_from", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    effectiveUntil: timestamp("effective_until", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -139,6 +404,9 @@ export const teamMemberships = pgTable(
       columns: [table.tenantId, table.actorId],
       foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId],
     }),
+    check("team_memberships_status_ck", sql`${table.status} IN ('active', 'suspended', 'expired', 'revoked')`),
+    check("team_memberships_effective_period_ck", sql`${table.effectiveUntil} IS NULL OR ${table.effectiveUntil} > ${table.effectiveFrom}`),
+    check("team_memberships_version_positive_ck", sql`${table.version} > 0`),
   ],
 );
 

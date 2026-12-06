@@ -1,0 +1,2 @@
+ALTER TABLE "policy_revisions" DROP CONSTRAINT "policy_revisions_published_consistency_ck";--> statement-breakpoint
+ALTER TABLE "policy_revisions" ADD CONSTRAINT "policy_revisions_published_consistency_ck" CHECK (("policy_revisions"."status" = 'draft') = ("policy_revisions"."published_at" IS NULL));

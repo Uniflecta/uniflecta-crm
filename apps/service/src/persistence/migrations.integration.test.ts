@@ -76,7 +76,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     if (targetDatabase.rows[0].existing_table !== null) {
       throw new Error(`Upgrade database ${targetDatabase.rows[0].database_name} was not empty.`);
     }
-    await applyMigrations(upgradeDatabasePool, 0, 3);
+    await applyMigrations(upgradeDatabasePool, 0, 4);
     await upgradeDatabasePool.query(
       "INSERT INTO contacts (id, tenant_id, given_name) VALUES ($1, $2, 'Legacy contact')",
       [randomUUID(), randomUUID()],
@@ -85,7 +85,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "INSERT INTO accounts (id, tenant_id, legal_name) VALUES ($1, $2, 'Legacy account')",
       [randomUUID(), randomUUID()],
     );
-    await applyMigrations(upgradeDatabasePool, 3, 4);
+    await applyMigrations(upgradeDatabasePool, 4, 8);
   }, 30_000);
 
   afterAll(async () => {
@@ -112,12 +112,21 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const result = await cleanDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(result.rows[0].count).toBe(4);
+    expect(result.rows[0].count).toBe(8);
 
     const requiredTables = [
       "tenants",
       "actors",
       "tenant_memberships",
+      "identity_provider_links",
+      "authorization_roles",
+      "authorization_permissions",
+      "membership_role_assignments",
+      "authorization_policies",
+      "policy_revisions",
+      "access_grants",
+      "security_sessions",
+      "service_identities",
       "contacts",
       "accounts",
       "contact_emails",
@@ -158,7 +167,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const migrations = await upgradeDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(migrations.rows[0].count).toBe(4);
+    expect(migrations.rows[0].count).toBe(8);
   });
 
   it("commits and rolls back service transactions, including nested savepoints", async () => {
@@ -281,6 +290,10 @@ describeIfDatabase("PostgreSQL migrations", () => {
         "INSERT INTO tenant_memberships (tenant_id, actor_id) VALUES ($1, $2), ($3, $4)",
         [tenantA, actorA, tenantB, actorB],
       );
+      const membershipA = (await connection.query(
+        "SELECT id FROM tenant_memberships WHERE tenant_id = $1 AND actor_id = $2",
+        [tenantA, actorA],
+      )).rows[0].id as string;
       await connection.query(
         "INSERT INTO contacts (id, tenant_id, given_name) VALUES ($1, $2, 'A'), ($3, $4, 'B')",
         [contactA, tenantA, contactB, tenantB],
@@ -313,6 +326,55 @@ describeIfDatabase("PostgreSQL migrations", () => {
         "23503",
         "INSERT INTO contacts (tenant_id, owner_id) VALUES ($1, $2)",
         [tenantA, actorB],
+      );
+
+      const roleA = randomUUID();
+      const roleB = randomUUID();
+      const permissionId = randomUUID();
+      await connection.query(
+        "INSERT INTO authorization_roles (id, tenant_id, role_key, name) VALUES ($1, $2, 'sales', 'Sales'), ($3, $4, 'admin', 'Admin')",
+        [roleA, tenantA, roleB, tenantB],
+      );
+      await connection.query(
+        "INSERT INTO authorization_permissions (id, permission_key) VALUES ($1, 'contacts:read')",
+        [permissionId],
+      );
+      await connection.query(
+        "INSERT INTO role_permissions (tenant_id, role_id, permission_id) VALUES ($1, $2, $3)",
+        [tenantA, roleA, permissionId],
+      );
+      await expectConstraintError(
+        "23503",
+        "INSERT INTO role_permissions (tenant_id, role_id, permission_id) VALUES ($1, $2, $3)",
+        [tenantA, roleB, permissionId],
+      );
+      await connection.query(
+        "INSERT INTO membership_role_assignments (tenant_id, membership_id, role_id) VALUES ($1, $2, $3)",
+        [tenantA, membershipA, roleA],
+      );
+      await expectConstraintError(
+        "23503",
+        "INSERT INTO membership_role_assignments (tenant_id, membership_id, role_id) VALUES ($1, $2, $3)",
+        [tenantA, membershipA, roleB],
+      );
+      await expectConstraintError(
+        "23514",
+        "INSERT INTO tenant_memberships (tenant_id, actor_id, effective_from, effective_until) VALUES ($1, $2, now(), now())",
+        [tenantA, randomUUID()],
+      );
+      await connection.query(
+        "INSERT INTO authorization_policies (tenant_id, policy_key) VALUES ($1, 'default')",
+        [tenantA],
+      );
+      await expectConstraintError(
+        "23514",
+        "INSERT INTO authorization_policies (tenant_id, policy_key, status) VALUES ($1, 'invalid', 'enabled')",
+        [tenantA],
+      );
+      await expectConstraintError(
+        "23514",
+        "INSERT INTO tenant_memberships (tenant_id, actor_id, status) VALUES ($1, $2, 'disabled')",
+        [tenantA, randomUUID()],
       );
       await expectConstraintError(
         "23503",
