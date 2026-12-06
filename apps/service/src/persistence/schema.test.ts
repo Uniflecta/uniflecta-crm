@@ -12,6 +12,7 @@ describe("M01 persistence schema", () => {
         "actors",
         "tenant_memberships",
         "identity_provider_links",
+        "identity_invitations",
         "authorization_roles",
         "authorization_permissions",
         "role_permissions",

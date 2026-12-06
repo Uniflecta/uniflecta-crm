@@ -71,6 +71,11 @@ export const tenantMemberships = pgTable(
       table.tenantId,
       table.id,
     ),
+    uniqueIndex("tenant_memberships_tenant_id_id_actor_uq").on(
+      table.tenantId,
+      table.id,
+      table.actorId,
+    ),
     uniqueIndex("tenant_memberships_tenant_actor_uq").on(
       table.tenantId,
       table.actorId,
@@ -132,6 +137,49 @@ export const identityProviderLinks = pgTable(
     check("identity_provider_links_issuer_nonempty_ck", sql`length(trim(${table.issuer})) > 0`),
     check("identity_provider_links_subject_nonempty_ck", sql`length(trim(${table.subject})) > 0`),
     check("identity_provider_links_revoked_consistency_ck", sql`(${table.status} = 'revoked') = (${table.revokedAt} IS NOT NULL)`),
+  ],
+);
+
+/** Existing-identity-only tenant invitation; the bearer secret is never stored. */
+export const identityInvitations = pgTable(
+  "identity_invitations",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    actorId: uuid("actor_id").notNull(),
+    membershipId: uuid("membership_id").notNull(),
+    secretHash: text("secret_hash").notNull(),
+    status: text("status").notNull().default("pending"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdByActorId: uuid("created_by_actor_id").notNull(),
+    acceptedAt: timestamp("accepted_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("identity_invitations_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("identity_invitations_pending_membership_uq")
+      .on(table.tenantId, table.membershipId)
+      .where(sql`${table.status} = 'pending'`),
+    foreignKey({
+      name: "identity_invitations_membership_target_fk",
+      columns: [table.tenantId, table.membershipId, table.actorId],
+      foreignColumns: [tenantMemberships.tenantId, tenantMemberships.id, tenantMemberships.actorId],
+    }),
+    foreignKey({
+      name: "identity_invitations_creator_fk",
+      columns: [table.tenantId, table.createdByActorId],
+      foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId],
+    }),
+    check("identity_invitations_status_ck", sql`${table.status} IN ('pending', 'accepted', 'expired', 'revoked')`),
+    check("identity_invitations_hash_ck", sql`${table.secretHash} ~ '^[0-9a-f]{64}$'`),
+    check("identity_invitations_version_positive_ck", sql`${table.version} > 0`),
+    check("identity_invitations_terminal_time_ck", sql`
+      (${table.status} = 'accepted') = (${table.acceptedAt} IS NOT NULL)
+      AND (${table.status} = 'revoked') = (${table.revokedAt} IS NOT NULL)
+    `),
   ],
 );
 
