@@ -1,10 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { readMigrationFiles } from "drizzle-orm/migrator";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createDatabase } from "./database.js";
+import type { ServiceConfig } from "../config.js";
+import { createOperationContext } from "../security/operation-context.js";
 import * as schema from "./schema.js";
 
 const databaseUrl = process.env.MIGRATION_TEST_DATABASE_URL;
@@ -155,6 +159,84 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
     expect(migrations.rows[0].count).toBe(4);
+  });
+
+  it("commits and rolls back service transactions, including nested savepoints", async () => {
+    const isolatedDatabaseUrl = new URL(databaseUrl!);
+    isolatedDatabaseUrl.pathname = `/${databaseName}`;
+    const config: ServiceConfig = {
+      databaseUrl: isolatedDatabaseUrl.toString(),
+      host: "127.0.0.1",
+      port: 3001,
+      poolMax: 1,
+      connectionTimeoutMs: 5_000,
+        statementTimeoutMs: 30_000,
+        lockTimeoutMs: 5_000,
+    };
+    const database = createDatabase(config);
+    const context = createOperationContext("transaction-integration-test");
+    const tenantId = randomUUID();
+    const committedTenantId = randomUUID();
+
+    try {
+      await database.transaction(context, async (transaction, operationContext) => {
+        expect(operationContext).toBe(context);
+        await transaction.insert(schema.tenants).values({ id: committedTenantId, name: "Committed" });
+      });
+      await expect(
+        database.transaction(context, async (transaction) =>
+          transaction.select({ id: schema.tenants.id }).from(schema.tenants)
+            .where(eq(schema.tenants.id, committedTenantId)),
+        ),
+      ).resolves.toEqual([{ id: committedTenantId }]);
+
+      await expect(
+        database.transaction(context, async (transaction) => {
+          await transaction.insert(schema.tenants).values({ id: tenantId, name: "Rolled back" });
+          throw new Error("force rollback");
+        }),
+      ).rejects.toThrow("force rollback");
+      await expect(
+        database.transaction(context, async (transaction) =>
+          transaction.select({ id: schema.tenants.id }).from(schema.tenants)
+            .where(eq(schema.tenants.id, tenantId)),
+        ),
+      ).resolves.toEqual([]);
+
+      // With a one-client pool this later transaction would block if a rejected
+      // transaction failed to release its checked-out client.
+      const nestedTenantId = randomUUID();
+      await database.transaction(context, async (transaction) => {
+        await transaction.insert(schema.tenants).values({ id: tenantId, name: "Outer" });
+        await expect(
+          transaction.transaction(async (savepoint) => {
+            await savepoint.insert(schema.tenants).values({ id: nestedTenantId, name: "Nested" });
+            throw new Error("rollback savepoint");
+          }),
+        ).rejects.toThrow("rollback savepoint");
+        await transaction.update(schema.tenants)
+          .set({ name: "Outer committed" })
+          .where(eq(schema.tenants.id, tenantId));
+      });
+      const nestedResults = await database.transaction(context, (transaction) =>
+        transaction.select({ id: schema.tenants.id, name: schema.tenants.name })
+          .from(schema.tenants)
+          .where(sql`${schema.tenants.id} = ANY(${[tenantId, nestedTenantId]}::uuid[])`),
+      );
+      expect(nestedResults).toEqual([{ id: tenantId, name: "Outer committed" }]);
+
+      await database.transaction(context, async (transaction) => {
+        const timeoutResult = await transaction.execute(
+          sql`select current_setting('statement_timeout') as statement_timeout, current_setting('lock_timeout') as lock_timeout`,
+        );
+        expect(timeoutResult.rows[0]).toMatchObject({
+          statement_timeout: "30s",
+          lock_timeout: "5s",
+        });
+      });
+    } finally {
+      await database.close();
+    }
   });
 
   it("enforces tenant boundaries, active primary uniqueness, and relationship constraints", async () => {

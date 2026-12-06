@@ -17,6 +17,7 @@ import {
   type IdentityProvider,
   type TenantMembershipResolver,
 } from "./security/tenant-context.js";
+import { createOperationContext } from "./security/operation-context.js";
 
 export interface ServerSecurityDependencies {
   readonly identityProvider: IdentityProvider;
@@ -44,6 +45,7 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
   }).setValidatorCompiler(TypeBoxValidatorCompiler);
 
   app.decorateRequest("actorContext", null);
+  app.decorateRequest("operationContext", null);
 
   if (options.security.allowTestIdentityHeader) {
     if (process.env.NODE_ENV !== "test") {
@@ -124,6 +126,10 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
               }
             : options.security.identityProvider,
           options.security.membershipResolver,
+        );
+        request.operationContext = createOperationContext(
+          request.id,
+          request.actorContext,
         );
       });
       await secured.register(options.tenantRoutes!);

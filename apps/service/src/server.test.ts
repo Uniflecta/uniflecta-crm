@@ -50,6 +50,10 @@ const tenantRoutes: FastifyPluginAsync = async (app) => {
   });
 };
 
+const operationContextRoutes: FastifyPluginAsync = async (app) => {
+  app.get("/operation-context", async (request) => request.operationContext);
+};
+
 describe("createApplication", () => {
   it("closes the database pool when the app shuts down", async () => {
     const close = vi.fn(async () => undefined);
@@ -105,6 +109,30 @@ describe("createApplication", () => {
       code: "FORBIDDEN",
     });
     expect(response.body).not.toContain("secret-contact-id");
+    await app.close();
+  });
+
+  it("propagates verified actor context with the server request ID", async () => {
+    const app = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: securityDependencies(),
+      tenantRoutes: operationContextRoutes,
+      logger: false,
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/operation-context",
+      headers: { "x-tenant-id": tenantId },
+    });
+    const operationContext = response.json();
+
+    expect(response.statusCode).toBe(200);
+    expect(operationContext).toMatchObject({
+      requestId: expect.any(String),
+      actor: { subjectId, actorId, tenantId, membershipId },
+    });
+    expect(operationContext.requestId).not.toBe("x-tenant-id");
     await app.close();
   });
 

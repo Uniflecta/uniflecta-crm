@@ -4,6 +4,8 @@ export interface ServiceConfig {
   readonly port: number;
   readonly poolMax: number;
   readonly connectionTimeoutMs: number;
+  readonly statementTimeoutMs: number;
+  readonly lockTimeoutMs: number;
 }
 
 export class ConfigurationError extends Error {
@@ -44,9 +46,36 @@ export function parseServiceConfig(
     120_000,
     "PG_CONNECT_TIMEOUT_MS",
   );
+  const statementTimeoutMs = parseInteger(
+    environment.PG_STATEMENT_TIMEOUT_MS,
+    30_000,
+    100,
+    120_000,
+    "PG_STATEMENT_TIMEOUT_MS",
+  );
+  const lockTimeoutMs = parseInteger(
+    environment.PG_LOCK_TIMEOUT_MS,
+    5_000,
+    1,
+    30_000,
+    "PG_LOCK_TIMEOUT_MS",
+  );
+  if (lockTimeoutMs >= statementTimeoutMs) {
+    throw new ConfigurationError(
+      "PG_LOCK_TIMEOUT_MS must be less than PG_STATEMENT_TIMEOUT_MS.",
+    );
+  }
   const host = environment.HOST?.trim() || "127.0.0.1";
 
-  return { databaseUrl, host, port, poolMax, connectionTimeoutMs };
+  return {
+    databaseUrl,
+    host,
+    port,
+    poolMax,
+    connectionTimeoutMs,
+    statementTimeoutMs,
+    lockTimeoutMs,
+  };
 }
 
 function parseInteger(
