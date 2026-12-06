@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { and, eq, gt, isNull, or, sql } from "drizzle-orm";
 import type { FastifyRequest } from "fastify";
 import type { ServiceDatabase, ServiceTransaction } from "../persistence/database.js";
@@ -42,19 +42,17 @@ export type IdentityLifecycleEventType =
   | "m09.identity.reactivated"
   | "m09.identity.deactivated";
 
-/** Secret-free M15 handoff; implementations must persist it in the mutation transaction. */
+/** Minimized producer facts. Attribution and scope are supplied separately from trusted context. */
 export interface IdentityLifecycleAuditEvent {
+  readonly eventId: string;
   readonly eventType: IdentityLifecycleEventType;
   readonly occurredAt: Date;
-  readonly requestId: string;
-  readonly actorId: string;
   readonly subjectActorId: string;
-  readonly tenantId: string;
   readonly outcome: "success";
 }
 
 export interface IdentityLifecycleAuditSink {
-  append(transaction: ServiceTransaction, event: IdentityLifecycleAuditEvent): Promise<void>;
+  append(transaction: ServiceTransaction, context: OperationContext, event: IdentityLifecycleAuditEvent): Promise<void>;
 }
 
 /** Must evaluate current M09 administration authority for the named tenant/action. */
@@ -162,6 +160,18 @@ function safeHashEqual(actual: string, expected: string): boolean {
   return timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(expected, "hex"));
 }
 
+function validateLifecycleEvent(
+  event: IdentityLifecycleAuditEvent,
+  expectedType: IdentityLifecycleEventType,
+  expectedSubjectActorId: string,
+): void {
+  if (!event || !UUID_PATTERN.test(event.eventId) || event.eventType !== expectedType ||
+    event.subjectActorId !== expectedSubjectActorId || event.outcome !== "success" ||
+    !(event.occurredAt instanceof Date) || !Number.isFinite(event.occurredAt.getTime())) {
+    throw new IdentityLifecycleError("INVALID_REQUEST");
+  }
+}
+
 export class IdentityLifecycleService {
   constructor(
     private readonly store: IdentityLifecycleStore,
@@ -181,7 +191,7 @@ export class IdentityLifecycleService {
     const expiresAt = this.expiry(ttlMs);
     await this.authorize(context, "invitation.create", tenantId, actorId);
     const secret = newSecret();
-    const event = this.event(context, "m09.invitation.created", actorId, tenantId);
+    const event = this.event("m09.invitation.created", actorId);
     const created = await this.callStore(() => this.store.createInvitation({
       context,
       tenantId,
@@ -214,7 +224,7 @@ export class IdentityLifecycleService {
     }
     const target = await this.callStore(() => this.store.findInvitationTenant(invitationId));
     if (!target) throw new IdentityLifecycleError("INVITATION_INVALID");
-    const event = this.event(context, "m09.invitation.accepted", target.actorId, target.tenantId, target.actorId);
+    const event = this.event("m09.invitation.accepted", target.actorId);
     const result = await this.callStore(() => this.store.acceptInvitation({
       context,
       invitationId,
@@ -239,7 +249,7 @@ export class IdentityLifecycleService {
       invitationId,
       secretHash: tokenHash(secret),
       expiresAt,
-      event: this.event(context, "m09.invitation.resent", target.actorId, target.tenantId),
+      event: this.event("m09.invitation.resent", target.actorId),
     }));
     return { invitationId: newInvitationId, secret, expiresAt: expiresAt.toISOString() };
   }
@@ -252,7 +262,7 @@ export class IdentityLifecycleService {
     await this.callStore(() => this.store.revokeInvitation({
       context,
       invitationId,
-      event: this.event(context, "m09.invitation.revoked", target.actorId, target.tenantId),
+      event: this.event("m09.invitation.revoked", target.actorId),
     }));
   }
 
@@ -293,7 +303,7 @@ export class IdentityLifecycleService {
       tenantId,
       membershipId,
       to,
-      event: this.event(context, eventType, actorId, tenantId),
+      event: this.event(eventType, actorId),
     }));
   }
 
@@ -314,7 +324,7 @@ export class IdentityLifecycleService {
       tenantId,
       actorId,
       to,
-      event: this.event(context, eventType, actorId, tenantId),
+      event: this.event(eventType, actorId),
     }));
   }
 
@@ -350,21 +360,14 @@ export class IdentityLifecycleService {
   }
 
   private event(
-    context: OperationContext,
     eventType: IdentityLifecycleEventType,
     subjectActorId: string,
-    tenantId: string,
-    actorFallback?: string,
   ): IdentityLifecycleAuditEvent {
-    const actorId = context.actor?.actorId ?? actorFallback;
-    if (!actorId) throw new IdentityLifecycleError("FORBIDDEN");
     return Object.freeze({
+      eventId: randomUUID(),
       eventType,
       occurredAt: this.clock(),
-      requestId: context.requestId,
-      actorId,
       subjectActorId,
-      tenantId,
       outcome: "success",
     });
   }
@@ -390,6 +393,9 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
 
   async createInvitation(input: Parameters<IdentityLifecycleStore["createInvitation"]>[0]): Promise<{ invitationId: string }> {
     return this.database.transaction(input.context, async (tx) => {
+      const creatorActorId = input.context.actor?.actorId;
+      if (!creatorActorId || input.context.actor.tenantId !== input.tenantId) throw new IdentityLifecycleError("FORBIDDEN");
+      validateLifecycleEvent(input.event, "m09.invitation.created", input.actorId);
       const target = await tx.select({ actorId: actors.id })
         .from(actors)
         .innerJoin(identityProviderLinks, and(
@@ -407,7 +413,7 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
       const [creatorMembership] = await tx.select({ id: tenantMemberships.id }).from(tenantMemberships)
         .where(and(
           eq(tenantMemberships.tenantId, input.tenantId),
-          eq(tenantMemberships.actorId, input.event.actorId),
+          eq(tenantMemberships.actorId, creatorActorId),
           eq(tenantMemberships.status, "active"),
           sql`${tenantMemberships.effectiveFrom} <= now()`,
           sql`${tenantMemberships.effectiveUntil} IS NULL OR ${tenantMemberships.effectiveUntil} > now()`,
@@ -455,9 +461,9 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
         membershipId,
         secretHash: input.secretHash,
         expiresAt: input.expiresAt,
-        createdByActorId: input.event.actorId,
+        createdByActorId: creatorActorId,
       }).returning({ id: identityInvitations.id });
-      await this.audit.append(tx, input.event);
+      await this.audit.append(tx, input.context, { ...input.event, eventType: "m09.invitation.created" });
       return { invitationId: invitation.id };
     });
   }
@@ -478,6 +484,7 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
       if (invitation.status === "revoked") throw new IdentityLifecycleError("INVITATION_REVOKED");
       if (invitation.status !== "pending") throw new IdentityLifecycleError("INVITATION_EXPIRED");
       if (invitation.expiresAt <= new Date()) {
+        validateLifecycleEvent(input.event, "m09.invitation.accepted", invitation.actorId);
         await tx.update(identityInvitations).set({ status: "expired", version: sql`${identityInvitations.version} + 1`, updatedAt: new Date() })
           .where(and(eq(identityInvitations.id, invitation.id), eq(identityInvitations.status, "pending")));
         await tx.update(tenantMemberships).set({ status: "expired", version: sql`${tenantMemberships.version} + 1` })
@@ -486,7 +493,12 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
             eq(tenantMemberships.id, invitation.membershipId),
             eq(tenantMemberships.status, "invited"),
           ));
-        await this.audit.append(tx, { ...input.event, eventType: "m09.invitation.expired" });
+        await this.audit.append(tx, input.context, {
+          ...input.event,
+          eventId: randomUUID(),
+          eventType: "m09.invitation.expired",
+          occurredAt: new Date(),
+        });
         return "expired";
       }
       if (row.tenantStatus !== "active" || row.actorStatus !== "active") {
@@ -503,6 +515,7 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
           eq(actors.status, "active"),
         )).limit(1);
       if (matchingLink.length !== 1) throw new IdentityLifecycleError("INVITATION_INVALID");
+      validateLifecycleEvent(input.event, "m09.invitation.accepted", invitation.actorId);
       const [membership] = await tx.update(tenantMemberships).set({
         status: "active",
         effectiveFrom: new Date(),
@@ -523,15 +536,18 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
       }).where(and(eq(identityInvitations.id, invitation.id), eq(identityInvitations.status, "pending")))
         .returning({ id: identityInvitations.id });
       if (accepted.length !== 1) throw new IdentityLifecycleError("VERSION_CONFLICT");
-      await this.audit.append(tx, input.event);
+      await this.audit.append(tx, input.context, input.event);
       return "accepted";
     });
   }
 
   async resendInvitation(input: Parameters<IdentityLifecycleStore["resendInvitation"]>[0]): Promise<string> {
     return this.database.transaction(input.context, async (tx) => {
+      const creatorActorId = input.context.actor?.actorId;
+      if (!creatorActorId) throw new IdentityLifecycleError("FORBIDDEN");
       const [invitation] = await tx.select().from(identityInvitations).where(eq(identityInvitations.id, input.invitationId)).for("update").limit(1);
       if (!invitation || invitation.status === "revoked") throw new IdentityLifecycleError("INVITATION_INVALID");
+      if (input.context.actor?.tenantId !== invitation.tenantId) throw new IdentityLifecycleError("FORBIDDEN");
       if (invitation.status === "accepted") throw new IdentityLifecycleError("INVITATION_ALREADY_ACCEPTED");
       if (invitation.status === "expired" && invitation.expiresAt > new Date()) {
         throw new IdentityLifecycleError("INVALID_TRANSITION");
@@ -539,6 +555,7 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
       const [membership] = await tx.select({ status: tenantMemberships.status }).from(tenantMemberships)
         .where(and(eq(tenantMemberships.tenantId, invitation.tenantId), eq(tenantMemberships.id, invitation.membershipId))).limit(1);
       if (membership?.status !== "invited") throw new IdentityLifecycleError("INVALID_TRANSITION");
+      validateLifecycleEvent(input.event, "m09.invitation.resent", invitation.actorId);
       await tx.update(identityInvitations).set({ status: "expired", version: sql`${identityInvitations.version} + 1`, updatedAt: new Date() })
         .where(and(eq(identityInvitations.tenantId, invitation.tenantId), eq(identityInvitations.membershipId, invitation.membershipId), eq(identityInvitations.status, "pending")));
       const [created] = await tx.insert(identityInvitations).values({
@@ -547,9 +564,9 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
         membershipId: invitation.membershipId,
         secretHash: input.secretHash,
         expiresAt: input.expiresAt,
-        createdByActorId: input.event.actorId,
+        createdByActorId: creatorActorId,
       }).returning({ id: identityInvitations.id });
-      await this.audit.append(tx, input.event);
+      await this.audit.append(tx, input.context, input.event);
       return created.id;
     });
   }
@@ -558,6 +575,8 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
     await this.database.transaction(input.context, async (tx) => {
       const [invitation] = await tx.select().from(identityInvitations).where(eq(identityInvitations.id, input.invitationId)).for("update").limit(1);
       if (!invitation || invitation.status !== "pending") throw new IdentityLifecycleError("INVALID_TRANSITION");
+      if (input.context.actor?.tenantId !== invitation.tenantId) throw new IdentityLifecycleError("FORBIDDEN");
+      validateLifecycleEvent(input.event, "m09.invitation.revoked", invitation.actorId);
       const [revoked] = await tx.update(identityInvitations).set({
         status: "revoked",
         revokedAt: new Date(),
@@ -567,12 +586,13 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
       if (!revoked) throw new IdentityLifecycleError("VERSION_CONFLICT");
       await tx.update(tenantMemberships).set({ status: "revoked", version: sql`${tenantMemberships.version} + 1` })
         .where(and(eq(tenantMemberships.tenantId, invitation.tenantId), eq(tenantMemberships.id, invitation.membershipId), eq(tenantMemberships.status, "invited")));
-      await this.audit.append(tx, input.event);
+      await this.audit.append(tx, input.context, input.event);
     });
   }
 
   async transitionMembership(input: Parameters<IdentityLifecycleStore["transitionMembership"]>[0]): Promise<string> {
     return this.database.transaction(input.context, async (tx) => {
+      if (input.context.actor?.tenantId !== input.tenantId) throw new IdentityLifecycleError("FORBIDDEN");
       const from = input.to === "suspended" ? "active" : "suspended";
       const [membership] = await tx.update(tenantMemberships).set({
         status: input.to,
@@ -586,17 +606,23 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
           : []),
       )).returning({ actorId: tenantMemberships.actorId });
       if (!membership) throw new IdentityLifecycleError("INVALID_TRANSITION");
+      validateLifecycleEvent(
+        input.event,
+        input.to === "suspended" ? "m09.membership.suspended" : "m09.membership.reactivated",
+        membership.actorId,
+      );
       if (input.to === "suspended") {
         await tx.update(securitySessions).set({ status: "revoked", revokedAt: new Date(), version: sql`${securitySessions.version} + 1` })
           .where(and(eq(securitySessions.actorId, membership.actorId), eq(securitySessions.status, "active")));
       }
-      await this.audit.append(tx, input.event);
+      await this.audit.append(tx, input.context, input.event);
       return membership.actorId;
     });
   }
 
   async transitionIdentity(input: Parameters<IdentityLifecycleStore["transitionIdentity"]>[0]): Promise<void> {
     await this.database.transaction(input.context, async (tx) => {
+      if (input.context.actor?.tenantId !== input.tenantId) throw new IdentityLifecycleError("FORBIDDEN");
       const allowedFrom = input.to === "active"
         ? eq(actors.status, "suspended")
         : input.to === "deactivated"
@@ -607,6 +633,11 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
         securityVersion: sql`${actors.securityVersion} + 1`,
       }).where(and(eq(actors.id, input.actorId), allowedFrom)).returning({ id: actors.id });
       if (!actor) throw new IdentityLifecycleError("INVALID_TRANSITION");
+      validateLifecycleEvent(
+        input.event,
+        input.to === "suspended" ? "m09.identity.suspended" : input.to === "active" ? "m09.identity.reactivated" : "m09.identity.deactivated",
+        input.actorId,
+      );
       if (input.to === "deactivated") {
         await tx.update(tenantMemberships).set({ status: "revoked", version: sql`${tenantMemberships.version} + 1` })
           .where(and(eq(tenantMemberships.actorId, input.actorId), or(eq(tenantMemberships.status, "active"), eq(tenantMemberships.status, "suspended"), eq(tenantMemberships.status, "invited"))));
@@ -617,7 +648,7 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
         await tx.update(securitySessions).set({ status: "revoked", revokedAt: new Date(), version: sql`${securitySessions.version} + 1` })
           .where(and(eq(securitySessions.actorId, input.actorId), eq(securitySessions.status, "active")));
       }
-      await this.audit.append(tx, input.event);
+      await this.audit.append(tx, input.context, input.event);
     });
   }
 

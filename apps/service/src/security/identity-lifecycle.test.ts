@@ -59,8 +59,12 @@ describe("M09 identity lifecycle operations", () => {
     const input = vi.mocked(store.createInvitation).mock.calls[0][0];
     expect(input.secretHash).toMatch(/^[0-9a-f]{64}$/);
     expect(input.secretHash).not.toBe(receipt.secret);
+    expect(input.event.eventId).toMatch(/^[0-9a-f-]{36}$/i);
     expect(input.event).not.toHaveProperty("secret");
-    expect(input.event.actorId).toBe(adminId);
+    expect(input.event).not.toHaveProperty("actorId");
+    expect(input.event).not.toHaveProperty("tenantId");
+    expect(input.event).not.toHaveProperty("requestId");
+    expect(input.event.eventType).toBe("m09.invitation.created");
     expect(input.event.subjectActorId).toBe(targetId);
   });
 
@@ -80,7 +84,13 @@ describe("M09 identity lifecycle operations", () => {
     const request = {} as import("fastify").FastifyRequest;
     await service.accept({ requestId: "accept-request", actor: null }, invitationId, "A".repeat(43), request);
     expect(store.acceptInvitation).toHaveBeenCalledOnce();
-    expect(vi.mocked(store.acceptInvitation).mock.calls[0][0].identity).toEqual(verifiedIdentity);
+    const acceptInput = vi.mocked(store.acceptInvitation).mock.calls[0][0];
+    expect(acceptInput.identity).toEqual(verifiedIdentity);
+    expect(acceptInput.event.eventId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(acceptInput.event.eventType).toBe("m09.invitation.accepted");
+    expect(acceptInput.event.subjectActorId).toBe(targetId);
+    expect(acceptInput.event).not.toHaveProperty("actorId");
+    expect(acceptInput.event).not.toHaveProperty("tenantId");
     expect(identityVerifier.authenticate).toHaveBeenCalledWith(request);
 
     vi.mocked(store.acceptInvitation).mockResolvedValue("already-accepted");

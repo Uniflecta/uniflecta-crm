@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { Algorithm, hash, verify } from "@node-rs/argon2";
 import { and, eq, or, sql } from "drizzle-orm";
 import type { ServiceDatabase, ServiceTransaction } from "../persistence/database.js";
@@ -25,17 +25,17 @@ const ARGON2_OPTIONS = {
 } as const;
 
 export interface RecoveryAuditEvent {
+  readonly eventId: string;
   readonly eventType: "m09.recovery.requested" | "m09.recovery.notification_sent" | "m09.recovery.delivery_failed" | "m09.recovery.completed";
   readonly occurredAt: Date;
-  readonly requestId: string;
   readonly outcome: "success" | "failure";
-  readonly tenantId?: string;
+  /** Authoritative subject reference; never used to derive actor or tenant scope. */
   readonly subjectActorId?: string;
 }
 
 /** M15 adapter; append must use the supplied transaction and must not persist secrets. */
 export interface RecoveryAuditSink {
-  append(transaction: ServiceTransaction, event: RecoveryAuditEvent): Promise<void>;
+  append(transaction: ServiceTransaction, context: OperationContext, event: RecoveryAuditEvent): Promise<void>;
 }
 
 /** M19 abuse-control adapter. `key` is a one-way digest, never the submitted username/token. */
@@ -63,7 +63,12 @@ export interface AccountRecoveryStore {
     readonly expiresAt: Date;
     readonly event: RecoveryAuditEvent;
   }): Promise<{ readonly challengeId: string; readonly actorId: string } | null>;
-  activateChallenge(input: { readonly context: OperationContext; readonly challengeId: string }): Promise<void>;
+  recordRequestAttempt(input: { readonly context: OperationContext; readonly event: RecoveryAuditEvent }): Promise<void>;
+  activateChallenge(input: {
+    readonly context: OperationContext;
+    readonly challengeId: string;
+    readonly event: RecoveryAuditEvent;
+  }): Promise<void>;
   invalidateChallenge(input: {
     readonly context: OperationContext;
     readonly challengeId: string;
@@ -145,6 +150,15 @@ function digestEqual(actual: string, expected: string): boolean {
   return timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(expected, "hex"));
 }
 
+function validateRecoveryEvent(event: RecoveryAuditEvent, expectedType: RecoveryAuditEvent["eventType"]): void {
+  if (!event || !UUID_PATTERN.test(event.eventId) || event.eventType !== expectedType ||
+    !(event.occurredAt instanceof Date) || !Number.isFinite(event.occurredAt.getTime()) ||
+    (event.outcome !== "success" && event.outcome !== "failure") ||
+    (event.subjectActorId !== undefined && !UUID_PATTERN.test(event.subjectActorId))) {
+    throw new AccountRecoveryError("INVALID_REQUEST");
+  }
+}
+
 function recoveryRateKey(secret: string, tenantId: string, identifier: string): string {
   return createHmac("sha256", secret).update(`${tenantId}\u0000${identifier}`, "utf8").digest("hex");
 }
@@ -195,9 +209,9 @@ export class AccountRecoveryService {
     const secret = randomBytes(32).toString("base64url");
     const expiresAt = new Date(this.clock().getTime() + RECOVERY_TTL_MS);
     const event: RecoveryAuditEvent = Object.freeze({
+      eventId: randomUUID(),
       eventType: "m09.recovery.requested",
       occurredAt: this.clock(),
-      requestId: context.requestId,
       outcome: "success",
     });
     let challenge: { readonly challengeId: string; readonly actorId: string } | null;
@@ -213,7 +227,14 @@ export class AccountRecoveryService {
     } catch {
       throw new AccountRecoveryError("DEPENDENCY_UNAVAILABLE");
     }
-    if (!challenge) return GENERIC_RECEIPT;
+    if (!challenge) {
+      try {
+        await this.store.recordRequestAttempt({ context, event });
+      } catch {
+        throw new AccountRecoveryError("DEPENDENCY_UNAVAILABLE");
+      }
+      return GENERIC_RECEIPT;
+    }
 
     try {
       await this.delivery.sendRecovery({
@@ -223,7 +244,6 @@ export class AccountRecoveryService {
         secret,
         expiresAt: expiresAt.toISOString(),
       });
-      await this.store.activateChallenge({ context, challengeId: challenge.challengeId });
     } catch {
       // A timeout can mean the message was delivered. Invalidate regardless; a failed/ambiguous delivery never leaves a usable secret.
       try {
@@ -231,17 +251,37 @@ export class AccountRecoveryService {
           context,
           challengeId: challenge.challengeId,
           event: Object.freeze({
+            eventId: randomUUID(),
             eventType: "m09.recovery.delivery_failed",
             occurredAt: this.clock(),
-            requestId: context.requestId,
             outcome: "failure",
-            tenantId: input.tenantId,
             subjectActorId: challenge.actorId,
           }),
         });
       } catch {
-        // The challenge remains short-lived and is also bound to credential and account state.
+        // The challenge remains unusable while delivery_pending, but failure to
+        // invalidate or capture the outcome must not be reported as a clean path.
+        throw new AccountRecoveryError("DEPENDENCY_UNAVAILABLE");
       }
+      return GENERIC_RECEIPT;
+    }
+    // Delivery and database activation are separate systems. If activation or
+    // required audit capture fails, leave the challenge unusable and do not
+    // misreport the delivery itself as failed or ambiguous.
+    try {
+      await this.store.activateChallenge({
+        context,
+        challengeId: challenge.challengeId,
+        event: Object.freeze({
+          eventId: randomUUID(),
+          eventType: "m09.recovery.notification_sent",
+          occurredAt: this.clock(),
+          outcome: "success",
+          subjectActorId: challenge.actorId,
+        }),
+      });
+    } catch {
+      throw new AccountRecoveryError("DEPENDENCY_UNAVAILABLE");
     }
     return GENERIC_RECEIPT;
   }
@@ -305,11 +345,10 @@ export class AccountRecoveryService {
         expectedCredentialVersion: challenge.credentialVersion,
         passwordHash,
         event: Object.freeze({
+          eventId: randomUUID(),
           eventType: "m09.recovery.completed",
           occurredAt: this.clock(),
-          requestId: context.requestId,
           outcome: "success",
-          tenantId: challenge.tenantId,
           subjectActorId: challenge.actorId,
         }),
       });
@@ -328,6 +367,10 @@ export class DatabaseAccountRecoveryStore implements AccountRecoveryStore {
 
   async createChallenge(input: Parameters<AccountRecoveryStore["createChallenge"]>[0]): Promise<{ challengeId: string; actorId: string } | null> {
     return this.database.transaction(input.context, async (tx) => {
+      validateRecoveryEvent(input.event, "m09.recovery.requested");
+      if (input.event.outcome !== "success" || input.event.subjectActorId !== undefined) {
+        throw new AccountRecoveryError("INVALID_REQUEST");
+      }
       const [credential] = await tx.select({ actorId: localCredentials.actorId })
         .from(localCredentials)
         .innerJoin(actors, eq(actors.id, localCredentials.actorId))
@@ -348,7 +391,6 @@ export class DatabaseAccountRecoveryStore implements AccountRecoveryStore {
           sql`${tenantMemberships.effectiveUntil} IS NULL OR ${tenantMemberships.effectiveUntil} > now()`,
         )).for("update").limit(1);
 
-      await this.audit.append(tx, input.event);
       if (!credential) return null;
       await tx.update(recoveryChallenges).set({
         status: "expired",
@@ -394,39 +436,56 @@ export class DatabaseAccountRecoveryStore implements AccountRecoveryStore {
         expiresAt: input.expiresAt,
         status: "delivery_pending",
       }).returning({ id: recoveryChallenges.id });
+      await this.audit.append(tx, input.context, {
+        ...input.event,
+      });
       return { challengeId: created.id, actorId: credential.actorId };
+    });
+  }
+
+  async recordRequestAttempt(input: Parameters<AccountRecoveryStore["recordRequestAttempt"]>[0]): Promise<void> {
+    validateRecoveryEvent(input.event, "m09.recovery.requested");
+    if (input.event.outcome !== "success" || input.event.subjectActorId !== undefined) {
+      throw new AccountRecoveryError("INVALID_REQUEST");
+    }
+    await this.database.transaction(input.context, async (tx) => {
+      await this.audit.append(tx, input.context, input.event);
     });
   }
 
   async invalidateChallenge(input: Parameters<AccountRecoveryStore["invalidateChallenge"]>[0]): Promise<void> {
     await this.database.transaction(input.context, async (tx) => {
+      validateRecoveryEvent(input.event, "m09.recovery.delivery_failed");
+      if (input.event.outcome !== "failure" || !input.event.subjectActorId) throw new AccountRecoveryError("INVALID_REQUEST");
       const [row] = await tx.update(recoveryChallenges).set({
         status: "invalidated",
         invalidatedAt: new Date(),
         version: sql`${recoveryChallenges.version} + 1`,
-      }).where(and(eq(recoveryChallenges.id, input.challengeId), eq(recoveryChallenges.status, "pending")))
+      }).where(and(
+        eq(recoveryChallenges.id, input.challengeId),
+        or(eq(recoveryChallenges.status, "pending"), eq(recoveryChallenges.status, "delivery_pending"))!,
+      ))
         .returning({ tenantId: recoveryChallenges.tenantId, actorId: recoveryChallenges.actorId });
-      if (row) await this.audit.append(tx, input.event);
+        if (!row || input.event.subjectActorId !== row.actorId) throw new AccountRecoveryError("INVALID_CHALLENGE");
+        await this.audit.append(tx, input.context, input.event);
     });
   }
 
-  async activateChallenge(input: { readonly context: OperationContext; readonly challengeId: string }): Promise<void> {
+  async activateChallenge(input: Parameters<AccountRecoveryStore["activateChallenge"]>[0]): Promise<void> {
     await this.database.transaction(input.context, async (tx) => {
+      validateRecoveryEvent(input.event, "m09.recovery.notification_sent");
+      if (input.event.outcome !== "success" || !input.event.subjectActorId) throw new AccountRecoveryError("INVALID_REQUEST");
       const [activated] = await tx.update(recoveryChallenges).set({ status: "pending" })
         .where(and(
           eq(recoveryChallenges.id, input.challengeId),
           eq(recoveryChallenges.status, "delivery_pending"),
         ))
         .returning({ id: recoveryChallenges.id, tenantId: recoveryChallenges.tenantId, actorId: recoveryChallenges.actorId });
-      if (!activated) throw new AccountRecoveryError("DEPENDENCY_UNAVAILABLE");
-      await this.audit.append(tx, {
-        eventType: "m09.recovery.notification_sent",
-        occurredAt: new Date(),
-        requestId: input.context.requestId,
-        outcome: "success",
-        tenantId: activated.tenantId,
-        subjectActorId: activated.actorId,
-      });
+      if (!activated || input.event.subjectActorId !== activated.actorId ||
+        input.event.eventType !== "m09.recovery.notification_sent" || input.event.outcome !== "success") {
+        throw new AccountRecoveryError("DEPENDENCY_UNAVAILABLE");
+      }
+      await this.audit.append(tx, input.context, input.event);
     });
   }
 
@@ -509,10 +568,12 @@ export class DatabaseAccountRecoveryStore implements AccountRecoveryStore {
 
   async completeRecovery(input: Parameters<AccountRecoveryStore["completeRecovery"]>[0]): Promise<void> {
     await this.database.transaction(input.context, async (tx) => {
+      validateRecoveryEvent(input.event, "m09.recovery.completed");
+      if (input.event.outcome !== "success" || !input.event.subjectActorId) throw new AccountRecoveryError("INVALID_REQUEST");
       const [challenge] = await tx.select().from(recoveryChallenges)
         .where(eq(recoveryChallenges.id, input.challengeId)).for("update").limit(1);
       if (!challenge || challenge.status !== "pending" || challenge.expiresAt <= new Date() ||
-        challenge.tenantId !== input.event.tenantId || challenge.actorId !== input.event.subjectActorId ||
+        challenge.actorId !== input.event.subjectActorId ||
         !digestEqual(challenge.secretHash, input.secretHash)) {
         throw new AccountRecoveryError(challenge && challenge.expiresAt <= new Date() ? "EXPIRED_CHALLENGE" : "INVALID_CHALLENGE");
       }
@@ -588,7 +649,7 @@ export class DatabaseAccountRecoveryStore implements AccountRecoveryStore {
         .where(eq(actors.id, challenge.actorId));
       await tx.update(securitySessions).set({ status: "revoked", revokedAt: new Date(), version: sql`${securitySessions.version} + 1` })
         .where(and(eq(securitySessions.actorId, challenge.actorId), eq(securitySessions.status, "active")));
-      await this.audit.append(tx, input.event);
+      await this.audit.append(tx, input.context, input.event);
     });
   }
 }

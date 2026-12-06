@@ -54,6 +54,7 @@ function makeHarness() {
     createChallenge: vi.fn(async () => state.challenge
       ? { challengeId: state.challenge.challengeId, actorId }
       : null),
+    recordRequestAttempt: vi.fn(async () => undefined),
     activateChallenge: vi.fn(async () => undefined),
     invalidateChallenge: vi.fn(async () => { state.used = true; }),
     inspectChallenge: vi.fn(async (secretHash) => state.used || !state.challenge ? null : {
@@ -104,6 +105,18 @@ describe("M09 account recovery", () => {
     expect(eligibleReceipt).toEqual(throttledReceipt);
     expect(eligibleReceipt.message).toContain("identity provider");
     expect(eligible.delivery.sendRecovery).toHaveBeenCalledOnce();
+    const challengeEvent = vi.mocked(eligible.store.createChallenge).mock.calls[0][0].event;
+    expect(challengeEvent.eventId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(challengeEvent.eventType).toBe("m09.recovery.requested");
+    expect(challengeEvent).not.toHaveProperty("tenantId");
+    expect(challengeEvent).not.toHaveProperty("requestId");
+    expect(challengeEvent).not.toHaveProperty("subjectActorId");
+    expect(vi.mocked(missing.store.recordRequestAttempt).mock.calls[0][0].event.eventType)
+      .toBe("m09.recovery.requested");
+    expect(vi.mocked(missing.store.recordRequestAttempt).mock.calls[0][0].event)
+      .not.toHaveProperty("subjectActorId");
+    expect(vi.mocked(missing.store.recordRequestAttempt).mock.calls[0][0].event)
+      .not.toHaveProperty("tenantId");
     expect(missing.delivery.sendRecovery).not.toHaveBeenCalled();
     expect(federatedOnly.delivery.sendRecovery).not.toHaveBeenCalled();
     expect(throttled.delivery.sendRecovery).not.toHaveBeenCalled();
@@ -117,6 +130,12 @@ describe("M09 account recovery", () => {
     expect(harness.state.deliveredSecret).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(harness.state.deliveredSecret).not.toBe(receipt.message);
     expect(harness.store.activateChallenge).toHaveBeenCalledOnce();
+    const activation = vi.mocked(harness.store.activateChallenge).mock.calls[0][0];
+    expect(activation.event.eventId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(activation.event.eventType).toBe("m09.recovery.notification_sent");
+    expect(activation.event.subjectActorId).toBe(actorId);
+    expect(activation.event).not.toHaveProperty("secret");
+    expect(activation.event).not.toHaveProperty("tenantId");
   });
 
   it("invalidates an unactivated challenge when delivery fails ambiguously", async () => {
@@ -125,7 +144,36 @@ describe("M09 account recovery", () => {
     harness.state.deliveryFails = true;
     await harness.service.initiate(context, { tenantId, username: "Alice" });
     expect(harness.store.invalidateChallenge).toHaveBeenCalledOnce();
+    const failureEvent = vi.mocked(harness.store.invalidateChallenge).mock.calls[0][0].event;
+    expect(failureEvent.eventType).toBe("m09.recovery.delivery_failed");
+    expect(failureEvent.outcome).toBe("failure");
+    expect(failureEvent.subjectActorId).toBe(actorId);
     expect(harness.store.activateChallenge).not.toHaveBeenCalled();
+  });
+
+  it("does not claim notification failure when delivery succeeded but activation/audit fails", async () => {
+    const harness = makeHarness();
+    harness.state.challenge = challengeRecord(storedPasswordHash);
+    vi.mocked(harness.store.activateChallenge).mockRejectedValue(new Error("audit append failed"));
+    await expect(harness.service.initiate(context, { tenantId, username: "Alice" }))
+      .rejects.toMatchObject({ code: "DEPENDENCY_UNAVAILABLE" });
+    expect(harness.store.invalidateChallenge).not.toHaveBeenCalled();
+  });
+
+  it("does not suppress challenge invalidation or audit failure after ambiguous delivery", async () => {
+    const harness = makeHarness();
+    harness.state.challenge = challengeRecord(storedPasswordHash);
+    harness.state.deliveryFails = true;
+    vi.mocked(harness.store.invalidateChallenge).mockRejectedValue(new Error("audit append failed"));
+    await expect(harness.service.initiate(context, { tenantId, username: "Alice" }))
+      .rejects.toMatchObject({ code: "DEPENDENCY_UNAVAILABLE" });
+  });
+
+  it("maps request-attempt capture outage to a generic dependency error", async () => {
+    const harness = makeHarness();
+    vi.mocked(harness.store.recordRequestAttempt).mockRejectedValue(new Error("audit unavailable"));
+    await expect(harness.service.initiate(context, { tenantId, username: "unknown" }))
+      .rejects.toMatchObject({ code: "DEPENDENCY_UNAVAILABLE" });
   });
 
   it("resets a password with a valid challenge, then rejects replay", async () => {
@@ -140,6 +188,11 @@ describe("M09 account recovery", () => {
     expect(harness.store.completeRecovery).toHaveBeenCalledOnce();
     const call = vi.mocked(harness.store.completeRecovery).mock.calls[0][0];
     expect(await verify(call.passwordHash, newPassword)).toBe(true);
+    expect(call.event.eventId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(call.event.eventType).toBe("m09.recovery.completed");
+    expect(call.event.subjectActorId).toBe(actorId);
+    expect(call.event).not.toHaveProperty("tenantId");
+    expect(call.event).not.toHaveProperty("secret");
     await expect(harness.service.complete(context, {
       tenantId,
       secret: harness.state.deliveredSecret,
