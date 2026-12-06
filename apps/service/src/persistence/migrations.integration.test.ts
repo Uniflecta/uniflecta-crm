@@ -85,7 +85,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "INSERT INTO accounts (id, tenant_id, legal_name) VALUES ($1, $2, 'Legacy account')",
       [randomUUID(), randomUUID()],
     );
-    await applyMigrations(upgradeDatabasePool, 4, 8);
+    await applyMigrations(upgradeDatabasePool, 4, 9);
   }, 30_000);
 
   afterAll(async () => {
@@ -112,13 +112,14 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const result = await cleanDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(result.rows[0].count).toBe(8);
+    expect(result.rows[0].count).toBe(9);
 
     const requiredTables = [
       "tenants",
       "actors",
       "tenant_memberships",
       "identity_provider_links",
+      "local_credentials",
       "authorization_roles",
       "authorization_permissions",
       "membership_role_assignments",
@@ -167,7 +168,30 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const migrations = await upgradeDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(migrations.rows[0].count).toBe(8);
+    expect(migrations.rows[0].count).toBe(9);
+  });
+
+  it("enforces tenant-scoped local username uniqueness and composite membership references", async () => {
+    const tenantId = randomUUID();
+    const actorId = randomUUID();
+    const otherActorId = randomUUID();
+    await cleanDatabasePool.query("INSERT INTO tenants (id, name, local_authentication_enabled) VALUES ($1, 'Local auth tenant', true)", [tenantId]);
+    await cleanDatabasePool.query("INSERT INTO actors (id, subject_id) VALUES ($1, 'local-actor'), ($2, 'other-actor')", [actorId, otherActorId]);
+    await cleanDatabasePool.query("INSERT INTO tenant_memberships (tenant_id, actor_id) VALUES ($1, $2), ($1, $3)", [tenantId, actorId, otherActorId]);
+    await cleanDatabasePool.query(
+      "INSERT INTO local_credentials (tenant_id, actor_id, username, normalized_username, password_hash) VALUES ($1, $2, 'Alice', 'alice', '$argon2id$test')",
+      [tenantId, actorId],
+    );
+    await expect(cleanDatabasePool.query(
+      "INSERT INTO local_credentials (tenant_id, actor_id, username, normalized_username, password_hash) VALUES ($1, $2, 'ALICE', 'alice', '$argon2id$test')",
+      [tenantId, otherActorId],
+    )).rejects.toMatchObject({ code: "23505" });
+    await expect(cleanDatabasePool.query(
+      "INSERT INTO local_credentials (tenant_id, actor_id, username, normalized_username, password_hash) VALUES ($1, $2, 'Alice', 'alice', '$argon2id$test')",
+      [randomUUID(), actorId],
+    )).rejects.toMatchObject({ code: "23503" });
+    const tenant = await cleanDatabasePool.query("SELECT local_authentication_enabled FROM tenants WHERE id = $1", [tenantId]);
+    expect(tenant.rows[0].local_authentication_enabled).toBe(true);
   });
 
   it("commits and rolls back service transactions, including nested savepoints", async () => {
@@ -183,6 +207,8 @@ describeIfDatabase("PostgreSQL migrations", () => {
       statementTimeoutMs: 30_000,
       lockTimeoutMs: 5_000,
       allowTestIdentityHeader: false,
+      localAuthenticationEnabled: false,
+      localAuthenticationMinimumPasswordLength: 15,
       oidc: null,
     };
     const database = createDatabase(config);

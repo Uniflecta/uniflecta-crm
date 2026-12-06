@@ -8,6 +8,8 @@ export interface ServiceConfig {
   readonly statementTimeoutMs: number;
   readonly lockTimeoutMs: number;
   readonly allowTestIdentityHeader: boolean;
+  readonly localAuthenticationEnabled: boolean;
+  readonly localAuthenticationMinimumPasswordLength: number;
   readonly oidc: OidcServiceConfig | null;
 }
 
@@ -95,6 +97,17 @@ export function parseServiceConfig(
       "ALLOW_TEST_IDENTITY_HEADER may only be enabled in the test environment.",
     );
   }
+  const localAuthenticationEnabled = parseBoolean(
+    values.LOCAL_AUTHENTICATION_ENABLED,
+    "LOCAL_AUTHENTICATION_ENABLED",
+  );
+  const localAuthenticationMinimumPasswordLength = parseInteger(
+    values.LOCAL_AUTHENTICATION_MIN_PASSWORD_LENGTH,
+    15,
+    12,
+    128,
+    "LOCAL_AUTHENTICATION_MIN_PASSWORD_LENGTH",
+  );
 
   const oidcIssuer = values.OIDC_ISSUER?.trim();
   const oidcAudience = values.OIDC_AUDIENCE?.trim();
@@ -132,6 +145,8 @@ export function parseServiceConfig(
     statementTimeoutMs,
     lockTimeoutMs,
     allowTestIdentityHeader,
+    localAuthenticationEnabled,
+    localAuthenticationMinimumPasswordLength,
     oidc,
   };
 }

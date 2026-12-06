@@ -18,6 +18,7 @@ export const tenants = pgTable("tenants", {
   id: uuid("id").defaultRandom().primaryKey(),
   name: text("name").notNull(),
   status: text("status").notNull().default("active"),
+  localAuthenticationEnabled: boolean("local_authentication_enabled").notNull().default(false),
   authorizationVersion: integer("authorization_version").notNull().default(1),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
@@ -78,6 +79,37 @@ export const tenantMemberships = pgTable(
     check("tenant_memberships_status_ck", sql`${table.status} IN ('invited', 'active', 'suspended', 'expired', 'revoked')`),
     check("tenant_memberships_effective_period_ck", sql`${table.effectiveUntil} IS NULL OR ${table.effectiveUntil} > ${table.effectiveFrom}`),
     check("tenant_memberships_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/** Tenant-scoped one-way password verifier; never contains plaintext credentials. */
+export const localCredentials = pgTable(
+  "local_credentials",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    actorId: uuid("actor_id").notNull(),
+    username: text("username").notNull(),
+    normalizedUsername: text("normalized_username").notNull(),
+    passwordHash: text("password_hash").notNull(),
+    status: text("status").notNull().default("active"),
+    passwordChangedAt: timestamp("password_changed_at", { withTimezone: true }).notNull().defaultNow(),
+    version: integer("version").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("local_credentials_tenant_actor_uq").on(table.tenantId, table.actorId),
+    uniqueIndex("local_credentials_tenant_username_uq").on(table.tenantId, table.normalizedUsername),
+    foreignKey({
+      name: "local_credentials_membership_fk",
+      columns: [table.tenantId, table.actorId],
+      foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId],
+    }),
+    check("local_credentials_status_ck", sql`${table.status} IN ('active', 'disabled', 'revoked')`),
+    check("local_credentials_version_positive_ck", sql`${table.version} > 0`),
+    check("local_credentials_username_nonempty_ck", sql`length(trim(${table.username})) > 0 AND length(trim(${table.normalizedUsername})) > 0`),
+    check("local_credentials_hash_nonempty_ck", sql`length(${table.passwordHash}) > 0`),
   ],
 );
 

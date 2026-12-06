@@ -17,6 +17,8 @@ describe("parseServiceConfig", () => {
       statementTimeoutMs: 30_000,
       lockTimeoutMs: 5_000,
       allowTestIdentityHeader: false,
+      localAuthenticationEnabled: false,
+      localAuthenticationMinimumPasswordLength: 15,
       oidc: null,
     });
 
@@ -59,6 +61,25 @@ describe("parseServiceConfig", () => {
     ).toThrow(/only be enabled in the test environment/);
   });
 
+  it("keeps local authentication disabled by default and enables it only explicitly", () => {
+    expect(parseServiceConfig(validEnvironment).localAuthenticationEnabled).toBe(false);
+    expect(parseServiceConfig({
+      ...validEnvironment,
+      LOCAL_AUTHENTICATION_ENABLED: "true",
+    }).localAuthenticationEnabled).toBe(true);
+  });
+
+  it("bounds the configurable local password minimum length", () => {
+    expect(parseServiceConfig({
+      ...validEnvironment,
+      LOCAL_AUTHENTICATION_MIN_PASSWORD_LENGTH: "20",
+    }).localAuthenticationMinimumPasswordLength).toBe(20);
+    expect(() => parseServiceConfig({
+      ...validEnvironment,
+      LOCAL_AUTHENTICATION_MIN_PASSWORD_LENGTH: "8",
+    })).toThrow(/between 12 and 128/);
+  });
+
   it.each(["HOST", "PORT"])(
     "requires %s to be explicit in production",
     (key) => {
@@ -87,6 +108,7 @@ describe("parseServiceConfig", () => {
     [{ DATABASE_URL: "not a url" }, /valid PostgreSQL URL/],
     [{ ...validEnvironment, NODE_ENV: "staging" }, /NODE_ENV/],
     [{ ...validEnvironment, ALLOW_TEST_IDENTITY_HEADER: "yes" }, /ALLOW_TEST_IDENTITY_HEADER/],
+    [{ ...validEnvironment, LOCAL_AUTHENTICATION_ENABLED: "yes" }, /must be true or false/],
   ])("rejects unsafe or invalid configuration %#", (environment, expected) => {
     expect(() => parseServiceConfig(environment)).toThrowError(
       expect.objectContaining({
