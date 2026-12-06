@@ -1,4 +1,5 @@
 export interface ServiceConfig {
+  readonly environment: "development" | "test" | "production";
   readonly databaseUrl: string;
   readonly host: string;
   readonly port: number;
@@ -6,6 +7,7 @@ export interface ServiceConfig {
   readonly connectionTimeoutMs: number;
   readonly statementTimeoutMs: number;
   readonly lockTimeoutMs: number;
+  readonly allowTestIdentityHeader: boolean;
 }
 
 export class ConfigurationError extends Error {
@@ -16,9 +18,20 @@ export class ConfigurationError extends Error {
 }
 
 export function parseServiceConfig(
-  environment: Readonly<Record<string, string | undefined>>,
+  values: Readonly<Record<string, string | undefined>>,
 ): ServiceConfig {
-  const databaseUrl = environment.DATABASE_URL?.trim();
+  const environment = parseEnvironment(values.NODE_ENV);
+  const isProduction = environment === "production";
+  const rawHost = environmentValue(values, "HOST");
+  const rawPort = environmentValue(values, "PORT");
+  if (isProduction && !rawHost) {
+    throw new ConfigurationError("HOST must be explicitly configured in production.");
+  }
+  if (isProduction && !rawPort) {
+    throw new ConfigurationError("PORT must be explicitly configured in production.");
+  }
+
+  const databaseUrl = values.DATABASE_URL?.trim();
   if (!databaseUrl) {
     throw new ConfigurationError("DATABASE_URL must be configured.");
   }
@@ -37,24 +50,24 @@ export function parseServiceConfig(
     throw new ConfigurationError("DATABASE_URL must use PostgreSQL.");
   }
 
-  const port = parseInteger(environment.PORT, 3001, 1, 65_535, "PORT");
-  const poolMax = parseInteger(environment.PG_POOL_MAX, 10, 1, 100, "PG_POOL_MAX");
+  const port = parseInteger(rawPort, 3001, 1, 65_535, "PORT");
+  const poolMax = parseInteger(values.PG_POOL_MAX, 10, 1, 100, "PG_POOL_MAX");
   const connectionTimeoutMs = parseInteger(
-    environment.PG_CONNECT_TIMEOUT_MS,
+    values.PG_CONNECT_TIMEOUT_MS,
     5_000,
     100,
     120_000,
     "PG_CONNECT_TIMEOUT_MS",
   );
   const statementTimeoutMs = parseInteger(
-    environment.PG_STATEMENT_TIMEOUT_MS,
+    values.PG_STATEMENT_TIMEOUT_MS,
     30_000,
     100,
     120_000,
     "PG_STATEMENT_TIMEOUT_MS",
   );
   const lockTimeoutMs = parseInteger(
-    environment.PG_LOCK_TIMEOUT_MS,
+    values.PG_LOCK_TIMEOUT_MS,
     5_000,
     1,
     30_000,
@@ -65,9 +78,19 @@ export function parseServiceConfig(
       "PG_LOCK_TIMEOUT_MS must be less than PG_STATEMENT_TIMEOUT_MS.",
     );
   }
-  const host = environment.HOST?.trim() || "127.0.0.1";
+  const host = rawHost || "127.0.0.1";
+  const allowTestIdentityHeader = parseBoolean(
+    values.ALLOW_TEST_IDENTITY_HEADER,
+    "ALLOW_TEST_IDENTITY_HEADER",
+  );
+  if (allowTestIdentityHeader && environment !== "test") {
+    throw new ConfigurationError(
+      "ALLOW_TEST_IDENTITY_HEADER may only be enabled in the test environment.",
+    );
+  }
 
   return {
+    environment,
     databaseUrl,
     host,
     port,
@@ -75,7 +98,34 @@ export function parseServiceConfig(
     connectionTimeoutMs,
     statementTimeoutMs,
     lockTimeoutMs,
+    allowTestIdentityHeader,
   };
+}
+
+function parseEnvironment(
+  rawValue: string | undefined,
+): ServiceConfig["environment"] {
+  const value = rawValue?.trim() || "development";
+  if (value === "development" || value === "test" || value === "production") {
+    return value;
+  }
+  throw new ConfigurationError(
+    "NODE_ENV must be development, test, or production.",
+  );
+}
+
+function environmentValue(
+  values: Readonly<Record<string, string | undefined>>,
+  key: "HOST" | "PORT",
+): string | undefined {
+  const value = values[key]?.trim();
+  return value || undefined;
+}
+
+function parseBoolean(rawValue: string | undefined, name: string): boolean {
+  if (rawValue === undefined || rawValue.trim() === "false") return false;
+  if (rawValue.trim() === "true") return true;
+  throw new ConfigurationError(`${name} must be true or false.`);
 }
 
 function parseInteger(

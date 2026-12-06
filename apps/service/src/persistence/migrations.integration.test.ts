@@ -165,13 +165,15 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const isolatedDatabaseUrl = new URL(databaseUrl!);
     isolatedDatabaseUrl.pathname = `/${databaseName}`;
     const config: ServiceConfig = {
+      environment: "test",
       databaseUrl: isolatedDatabaseUrl.toString(),
       host: "127.0.0.1",
       port: 3001,
       poolMax: 1,
       connectionTimeoutMs: 5_000,
-        statementTimeoutMs: 30_000,
-        lockTimeoutMs: 5_000,
+      statementTimeoutMs: 30_000,
+      lockTimeoutMs: 5_000,
+      allowTestIdentityHeader: false,
     };
     const database = createDatabase(config);
     const context = createOperationContext("transaction-integration-test");

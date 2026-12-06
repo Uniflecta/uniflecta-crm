@@ -40,7 +40,12 @@ const readinessResponse = Type.Object({
 export function createApplication(options: ApplicationOptions): FastifyInstance {
   const app = Fastify({
     logger: options.logger ?? {
-      redact: ["req.headers.authorization", "req.headers.cookie"],
+      redact: [
+        "req.headers.authorization",
+        "req.headers.cookie",
+        'req.headers["x-api-key"]',
+        'req.headers["x-auth-token"]',
+      ],
     },
   }).setValidatorCompiler(TypeBoxValidatorCompiler);
 

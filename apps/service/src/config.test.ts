@@ -8,6 +8,7 @@ const validEnvironment = {
 describe("parseServiceConfig", () => {
   it("applies safe defaults and parses configured bounds", () => {
     expect(parseServiceConfig(validEnvironment)).toEqual({
+      environment: "development",
       databaseUrl: validEnvironment.DATABASE_URL,
       host: "127.0.0.1",
       port: 3001,
@@ -15,6 +16,7 @@ describe("parseServiceConfig", () => {
       connectionTimeoutMs: 5_000,
       statementTimeoutMs: 30_000,
       lockTimeoutMs: 5_000,
+      allowTestIdentityHeader: false,
     });
 
     expect(
@@ -36,6 +38,43 @@ describe("parseServiceConfig", () => {
     });
   });
 
+  it("allows the test identity adapter only in the test environment", () => {
+    expect(
+      parseServiceConfig({
+        ...validEnvironment,
+        NODE_ENV: "test",
+        ALLOW_TEST_IDENTITY_HEADER: "true",
+      }).allowTestIdentityHeader,
+    ).toBe(true);
+
+    expect(() =>
+      parseServiceConfig({
+        ...validEnvironment,
+        NODE_ENV: "production",
+        HOST: "0.0.0.0",
+        PORT: "3001",
+        ALLOW_TEST_IDENTITY_HEADER: "true",
+      }),
+    ).toThrow(/only be enabled in the test environment/);
+  });
+
+  it.each(["HOST", "PORT"])(
+    "requires %s to be explicit in production",
+    (key) => {
+      const productionEnvironment = {
+        ...validEnvironment,
+        NODE_ENV: "production",
+        HOST: "0.0.0.0",
+        PORT: "3001",
+      };
+      delete productionEnvironment[key as "HOST" | "PORT"];
+
+      expect(() => parseServiceConfig(productionEnvironment)).toThrow(
+        new RegExp(`${key} must be explicitly configured in production`),
+      );
+    },
+  );
+
   it.each([
     [{}, /DATABASE_URL/],
     [{ DATABASE_URL: "postgres://user:secret@localhost/db", PORT: "0" }, /PORT/],
@@ -45,6 +84,8 @@ describe("parseServiceConfig", () => {
     [{ ...validEnvironment, PG_STATEMENT_TIMEOUT_MS: "99" }, /PG_STATEMENT_TIMEOUT_MS/],
     [{ DATABASE_URL: "https://localhost/db" }, /PostgreSQL/],
     [{ DATABASE_URL: "not a url" }, /valid PostgreSQL URL/],
+    [{ ...validEnvironment, NODE_ENV: "staging" }, /NODE_ENV/],
+    [{ ...validEnvironment, ALLOW_TEST_IDENTITY_HEADER: "yes" }, /ALLOW_TEST_IDENTITY_HEADER/],
   ])("rejects unsafe or invalid configuration %#", (environment, expected) => {
     expect(() => parseServiceConfig(environment)).toThrowError(
       expect.objectContaining({
