@@ -6,6 +6,7 @@ import {
   index,
   integer,
   jsonb,
+  numeric,
   pgTable,
   text,
   timestamp,
@@ -1260,5 +1261,222 @@ export const auditEvents = pgTable(
       'correlationId', ${table.correlationId}, 'requestId', ${table.requestId},
       'changes', ${table.changes}, 'details', ${table.details}
     )::text) <= 32768`),
+  ],
+);
+
+/**
+ * M02 lead records. Status and configuration keys are opaque references to
+ * M06/M18-owned definitions; this schema deliberately does not own those
+ * lifecycle or publication stores.
+ */
+export const leads = pgTable(
+  "leads",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    name: text("name").notNull(),
+    companyName: text("company_name"),
+    statusKey: text("status_key").notNull().default("new"),
+    statusDefinitionVersion: integer("status_definition_version"),
+    ownerId: uuid("owner_id"),
+    linkedContactId: uuid("linked_contact_id"),
+    linkedAccountId: uuid("linked_account_id"),
+    qualificationConfigurationRef: text("qualification_configuration_ref"),
+    expectedValue: numeric("expected_value", { precision: 18, scale: 4 }),
+    currencyCode: text("currency_code"),
+    ...auditColumns(),
+  },
+  (table) => [
+    uniqueIndex("leads_tenant_id_id_uq").on(table.tenantId, table.id),
+    index("leads_tenant_status_idx").on(table.tenantId, table.statusKey),
+    index("leads_tenant_owner_idx").on(table.tenantId, table.ownerId),
+    index("leads_tenant_created_idx").on(table.tenantId, table.createdAt, table.id),
+    index("leads_tenant_contact_idx").on(table.tenantId, table.linkedContactId),
+    index("leads_tenant_account_idx").on(table.tenantId, table.linkedAccountId),
+    foreignKey({
+      name: "leads_tenant_fk",
+      columns: [table.tenantId],
+      foreignColumns: [tenants.id],
+    }),
+    foreignKey({
+      name: "leads_owner_membership_same_tenant_fk",
+      columns: [table.tenantId, table.ownerId],
+      foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId],
+    }),
+    foreignKey({
+      name: "leads_contact_same_tenant_fk",
+      columns: [table.tenantId, table.linkedContactId],
+      foreignColumns: [contacts.tenantId, contacts.id],
+    }),
+    foreignKey({
+      name: "leads_account_same_tenant_fk",
+      columns: [table.tenantId, table.linkedAccountId],
+      foreignColumns: [accounts.tenantId, accounts.id],
+    }),
+    check("leads_name_nonempty_ck", sql`length(trim(${table.name})) > 0`),
+    check("leads_status_key_nonempty_ck", sql`length(trim(${table.statusKey})) > 0`),
+    check("leads_status_definition_version_ck", sql`${table.statusDefinitionVersion} IS NULL OR ${table.statusDefinitionVersion} > 0`),
+    check("leads_qualification_configuration_ref_ck", sql`${table.qualificationConfigurationRef} IS NULL OR length(trim(${table.qualificationConfigurationRef})) > 0`),
+    check("leads_expected_value_nonnegative_ck", sql`${table.expectedValue} IS NULL OR ${table.expectedValue} >= 0`),
+    check("leads_currency_code_ck", sql`${table.currencyCode} IS NULL OR ${table.currencyCode} ~ '^[A-Z]{3}$'`),
+    check("leads_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/** Tenant-owned sales pipeline metadata; publication remains M18-governed. */
+export const salesPipelines = pgTable(
+  "sales_pipelines",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    pipelineKey: text("pipeline_key").notNull(),
+    name: text("name").notNull(),
+    description: text("description"),
+    configurationRef: text("configuration_ref"),
+    ...auditColumns(),
+  },
+  (table) => [
+    uniqueIndex("sales_pipelines_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("sales_pipelines_tenant_key_uq").on(table.tenantId, table.pipelineKey),
+    uniqueIndex("sales_pipelines_tenant_name_uq").on(table.tenantId, table.name),
+    foreignKey({
+      name: "sales_pipelines_tenant_fk",
+      columns: [table.tenantId],
+      foreignColumns: [tenants.id],
+    }),
+    check("sales_pipelines_key_nonempty_ck", sql`length(trim(${table.pipelineKey})) > 0`),
+    check("sales_pipelines_name_nonempty_ck", sql`length(trim(${table.name})) > 0`),
+    check("sales_pipelines_configuration_ref_ck", sql`${table.configurationRef} IS NULL OR length(trim(${table.configurationRef})) > 0`),
+    check("sales_pipelines_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/**
+ * Pipeline stages are M02-owned metadata. The composite unique key supports
+ * opportunity references that prove the selected stage belongs to its
+ * selected pipeline and tenant.
+ */
+export const salesPipelineStages = pgTable(
+  "sales_pipeline_stages",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    pipelineId: uuid("pipeline_id").notNull(),
+    stageKey: text("stage_key").notNull(),
+    name: text("name").notNull(),
+    description: text("description"),
+    position: integer("position").notNull(),
+    defaultProbability: numeric("default_probability", { precision: 5, scale: 2 }),
+    ...auditColumns(),
+  },
+  (table) => [
+    uniqueIndex("sales_pipeline_stages_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("sales_pipeline_stages_tenant_pipeline_id_id_uq").on(table.tenantId, table.pipelineId, table.id),
+    uniqueIndex("sales_pipeline_stages_tenant_pipeline_key_uq").on(table.tenantId, table.pipelineId, table.stageKey),
+    uniqueIndex("sales_pipeline_stages_tenant_pipeline_position_uq").on(table.tenantId, table.pipelineId, table.position),
+    index("sales_pipeline_stages_tenant_pipeline_order_idx").on(table.tenantId, table.pipelineId, table.position),
+    foreignKey({
+      name: "sales_pipeline_stages_pipeline_same_tenant_fk",
+      columns: [table.tenantId, table.pipelineId],
+      foreignColumns: [salesPipelines.tenantId, salesPipelines.id],
+    }),
+    check("sales_pipeline_stages_key_nonempty_ck", sql`length(trim(${table.stageKey})) > 0`),
+    check("sales_pipeline_stages_name_nonempty_ck", sql`length(trim(${table.name})) > 0`),
+    check("sales_pipeline_stages_position_nonnegative_ck", sql`${table.position} >= 0`),
+    check("sales_pipeline_stages_probability_range_ck", sql`${table.defaultProbability} IS NULL OR (${table.defaultProbability} >= 0 AND ${table.defaultProbability} <= 100)`),
+    check("sales_pipeline_stages_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/** M02 opportunity facts and tenant-safe M01/pipeline associations. */
+export const opportunities = pgTable(
+  "opportunities",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    name: text("name").notNull(),
+    statusKey: text("status_key").notNull().default("open"),
+    statusDefinitionVersion: integer("status_definition_version"),
+    opportunityTypeKey: text("opportunity_type_key"),
+    ownerId: uuid("owner_id"),
+    accountId: uuid("account_id"),
+    primaryContactId: uuid("primary_contact_id"),
+    pipelineId: uuid("pipeline_id"),
+    stageId: uuid("stage_id"),
+    expectedValue: numeric("expected_value", { precision: 18, scale: 4 }),
+    currencyCode: text("currency_code"),
+    probability: numeric("probability", { precision: 5, scale: 2 }),
+    expectedCloseDate: date("expected_close_date"),
+    ...auditColumns(),
+  },
+  (table) => [
+    uniqueIndex("opportunities_tenant_id_id_uq").on(table.tenantId, table.id),
+    index("opportunities_tenant_status_idx").on(table.tenantId, table.statusKey),
+    index("opportunities_tenant_owner_idx").on(table.tenantId, table.ownerId),
+    index("opportunities_tenant_account_idx").on(table.tenantId, table.accountId),
+    index("opportunities_tenant_contact_idx").on(table.tenantId, table.primaryContactId),
+    index("opportunities_tenant_pipeline_stage_idx").on(table.tenantId, table.pipelineId, table.stageId),
+    index("opportunities_tenant_close_date_idx").on(table.tenantId, table.expectedCloseDate),
+    foreignKey({
+      name: "opportunities_tenant_fk",
+      columns: [table.tenantId],
+      foreignColumns: [tenants.id],
+    }),
+    foreignKey({
+      name: "opportunities_owner_membership_same_tenant_fk",
+      columns: [table.tenantId, table.ownerId],
+      foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId],
+    }),
+    foreignKey({
+      name: "opportunities_account_same_tenant_fk",
+      columns: [table.tenantId, table.accountId],
+      foreignColumns: [accounts.tenantId, accounts.id],
+    }),
+    foreignKey({
+      name: "opportunities_contact_same_tenant_fk",
+      columns: [table.tenantId, table.primaryContactId],
+      foreignColumns: [contacts.tenantId, contacts.id],
+    }),
+    foreignKey({
+      name: "opportunities_stage_same_tenant_pipeline_fk",
+      columns: [table.tenantId, table.pipelineId, table.stageId],
+      foreignColumns: [salesPipelineStages.tenantId, salesPipelineStages.pipelineId, salesPipelineStages.id],
+    }),
+    check("opportunities_name_nonempty_ck", sql`length(trim(${table.name})) > 0`),
+    check("opportunities_status_key_nonempty_ck", sql`length(trim(${table.statusKey})) > 0`),
+    check("opportunities_type_key_nonempty_ck", sql`${table.opportunityTypeKey} IS NULL OR length(trim(${table.opportunityTypeKey})) > 0`),
+    check("opportunities_status_definition_version_ck", sql`${table.statusDefinitionVersion} IS NULL OR ${table.statusDefinitionVersion} > 0`),
+    check("opportunities_pipeline_stage_pair_ck", sql`(${table.pipelineId} IS NULL) = (${table.stageId} IS NULL)`),
+    check("opportunities_expected_value_nonnegative_ck", sql`${table.expectedValue} IS NULL OR ${table.expectedValue} >= 0`),
+    check("opportunities_currency_code_ck", sql`${table.currencyCode} IS NULL OR ${table.currencyCode} ~ '^[A-Z]{3}$'`),
+    check("opportunities_probability_range_ck", sql`${table.probability} IS NULL OR (${table.probability} >= 0 AND ${table.probability} <= 100)`),
+    check("opportunities_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/** Opportunity/contact associations with tenant-local role uniqueness. */
+export const opportunityContacts = pgTable(
+  "opportunity_contacts",
+  {
+    tenantId: uuid("tenant_id").notNull(),
+    opportunityId: uuid("opportunity_id").notNull(),
+    contactId: uuid("contact_id").notNull(),
+    roleKey: text("role_key").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("opportunity_contacts_tenant_opportunity_contact_role_uq").on(table.tenantId, table.opportunityId, table.contactId, table.roleKey),
+    index("opportunity_contacts_tenant_contact_idx").on(table.tenantId, table.contactId),
+    foreignKey({
+      name: "opportunity_contacts_opportunity_same_tenant_fk",
+      columns: [table.tenantId, table.opportunityId],
+      foreignColumns: [opportunities.tenantId, opportunities.id],
+    }),
+    foreignKey({
+      name: "opportunity_contacts_contact_same_tenant_fk",
+      columns: [table.tenantId, table.contactId],
+      foreignColumns: [contacts.tenantId, contacts.id],
+    }),
+    check("opportunity_contacts_role_nonempty_ck", sql`length(trim(${table.roleKey})) > 0`),
   ],
 );

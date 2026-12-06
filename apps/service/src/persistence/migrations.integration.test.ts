@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { readMigrationFiles } from "drizzle-orm/migrator";
@@ -49,7 +49,7 @@ async function applyMigrations(pool: Pool, startIndex: number, endIndex: number)
 }
 
 describeIfDatabase("PostgreSQL migrations", () => {
-  const databaseName = `m01_migration_test_${randomUUID().replaceAll("-", "")}`;
+  const databaseName = `m02_migration_test_${randomUUID().replaceAll("-", "")}`;
   let adminPool: Pool;
   let cleanDatabasePool: Pool;
   let upgradeDatabasePool: Pool;
@@ -76,7 +76,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     if (targetDatabase.rows[0].existing_table !== null) {
       throw new Error(`Upgrade database ${targetDatabase.rows[0].database_name} was not empty.`);
     }
-    await applyMigrations(upgradeDatabasePool, 0, 4);
+    await applyMigrations(upgradeDatabasePool, 0, 2);
     await upgradeDatabasePool.query(
       "INSERT INTO contacts (id, tenant_id, given_name) VALUES ($1, $2, 'Legacy contact')",
       [randomUUID(), randomUUID()],
@@ -85,7 +85,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "INSERT INTO accounts (id, tenant_id, legal_name) VALUES ($1, $2, 'Legacy account')",
       [randomUUID(), randomUUID()],
     );
-    await applyMigrations(upgradeDatabasePool, 4, 13);
+    await applyMigrations(upgradeDatabasePool, 2, 14);
   }, 30_000);
 
   afterAll(async () => {
@@ -112,7 +112,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const result = await cleanDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(result.rows[0].count).toBe(13);
+    expect(result.rows[0].count).toBe(14);
 
     const requiredTables = [
       "tenants",
@@ -136,6 +136,11 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "contact_account_affiliations",
       "contact_relationships",
       "account_relationships",
+      "leads",
+      "opportunities",
+      "opportunity_contacts",
+      "sales_pipelines",
+      "sales_pipeline_stages",
     ];
     const tables = await cleanDatabasePool.query(
       "SELECT table_name FROM information_schema.tables WHERE table_schema = $1",
@@ -170,7 +175,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const migrations = await upgradeDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(migrations.rows[0].count).toBe(13);
+    expect(migrations.rows[0].count).toBe(14);
   });
 
   it("enforces tenant-scoped local username uniqueness and composite membership references", async () => {
@@ -261,7 +266,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
       const nestedResults = await database.transaction(context, (transaction) =>
         transaction.select({ id: schema.tenants.id, name: schema.tenants.name })
           .from(schema.tenants)
-          .where(sql`${schema.tenants.id} = ANY(${[tenantId, nestedTenantId]}::uuid[])`),
+          .where(inArray(schema.tenants.id, [tenantId, nestedTenantId])),
       );
       expect(nestedResults).toEqual([{ id: tenantId, name: "Outer committed" }]);
 
@@ -335,6 +340,65 @@ describeIfDatabase("PostgreSQL migrations", () => {
       await connection.query(
         "INSERT INTO accounts (id, tenant_id, legal_name) VALUES ($1, $2, 'Account A')",
         [accountA, tenantA],
+      );
+      const pipelineId = randomUUID();
+      const stageId = randomUUID();
+      const opportunityId = randomUUID();
+      await connection.query(
+        "INSERT INTO sales_pipelines (id, tenant_id, pipeline_key, name) VALUES ($1, $2, 'direct', 'Direct sales')",
+        [pipelineId, tenantA],
+      );
+      await connection.query(
+        `INSERT INTO sales_pipeline_stages (id, tenant_id, pipeline_id, stage_key, name, position, default_probability)
+         VALUES ($1, $2, $3, 'discovery', 'Discovery', 0, 25)`,
+        [stageId, tenantA, pipelineId],
+      );
+      await connection.query(
+        `INSERT INTO leads (tenant_id, name, owner_id, linked_contact_id, linked_account_id, expected_value, currency_code)
+         VALUES ($1, 'Qualified prospect', $2, $3, $4, 1250.50, 'EUR')`,
+        [tenantA, actorA, contactA, accountA],
+      );
+      await connection.query(
+        `INSERT INTO opportunities (
+           id, tenant_id, name, owner_id, account_id, primary_contact_id,
+           pipeline_id, stage_id, expected_value, currency_code, probability
+         ) VALUES ($1, $2, 'Initial opportunity', $3, $4, $5, $6, $7, 2500, 'USD', 35)`,
+        [opportunityId, tenantA, actorA, accountA, contactA, pipelineId, stageId],
+      );
+      await connection.query(
+        "INSERT INTO opportunity_contacts (tenant_id, opportunity_id, contact_id, role_key) VALUES ($1, $2, $3, 'decision_maker')",
+        [tenantA, opportunityId, contactA],
+      );
+      await expectConstraintError(
+        "23503",
+        "INSERT INTO leads (tenant_id, name, linked_contact_id) VALUES ($1, 'Cross-tenant lead', $2)",
+        [tenantB, contactA],
+      );
+      await expectConstraintError(
+        "23503",
+        `INSERT INTO opportunities (tenant_id, name, pipeline_id, stage_id)
+         VALUES ($1, 'Cross-tenant stage', $2, $3)`,
+        [tenantB, pipelineId, stageId],
+      );
+      await expectConstraintError(
+        "23514",
+        "INSERT INTO opportunities (tenant_id, name, probability) VALUES ($1, 'Invalid probability', 100.01)",
+        [tenantA],
+      );
+      await expectConstraintError(
+        "23514",
+        "INSERT INTO sales_pipeline_stages (tenant_id, pipeline_id, stage_key, name, position, default_probability) VALUES ($1, $2, 'invalid', 'Invalid probability', 1, -1)",
+        [tenantA, pipelineId],
+      );
+      await expectConstraintError(
+        "23514",
+        "INSERT INTO leads (tenant_id, name, version) VALUES ($1, 'Invalid version', 0)",
+        [tenantA],
+      );
+      await expectConstraintError(
+        "23503",
+        "INSERT INTO leads (tenant_id, name) VALUES ($1, 'Unknown tenant')",
+        [randomUUID()],
       );
       await expectConstraintError(
         "23503",

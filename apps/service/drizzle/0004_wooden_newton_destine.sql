@@ -156,6 +156,8 @@ ALTER TABLE "tenant_memberships" ADD COLUMN "effective_from" timestamp with time
 ALTER TABLE "tenant_memberships" ADD COLUMN "effective_until" timestamp with time zone;--> statement-breakpoint
 ALTER TABLE "tenant_memberships" ADD COLUMN "version" integer DEFAULT 1 NOT NULL;--> statement-breakpoint
 ALTER TABLE "tenants" ADD COLUMN "authorization_version" integer DEFAULT 1 NOT NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX "authorization_policies_tenant_id_id_uq" ON "authorization_policies" USING btree ("tenant_id","id");--> statement-breakpoint
+CREATE UNIQUE INDEX "authorization_roles_tenant_id_id_uq" ON "authorization_roles" USING btree ("tenant_id","id");--> statement-breakpoint
 ALTER TABLE "access_grants" ADD CONSTRAINT "access_grants_membership_fk" FOREIGN KEY ("tenant_id","membership_id") REFERENCES "public"."tenant_memberships"("tenant_id","id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "access_grants" ADD CONSTRAINT "access_grants_grantor_fk" FOREIGN KEY ("tenant_id","granted_by_actor_id") REFERENCES "public"."tenant_memberships"("tenant_id","actor_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "authorization_policies" ADD CONSTRAINT "authorization_policies_tenant_fk" FOREIGN KEY ("tenant_id") REFERENCES "public"."tenants"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
@@ -175,9 +177,7 @@ ALTER TABLE "service_identities" ADD CONSTRAINT "service_identities_membership_f
 CREATE UNIQUE INDEX "access_grants_tenant_id_id_uq" ON "access_grants" USING btree ("tenant_id","id");--> statement-breakpoint
 CREATE INDEX "access_grants_lookup_idx" ON "access_grants" USING btree ("tenant_id","membership_id","status","effective_until");--> statement-breakpoint
 CREATE UNIQUE INDEX "authorization_permissions_key_uq" ON "authorization_permissions" USING btree ("permission_key");--> statement-breakpoint
-CREATE UNIQUE INDEX "authorization_policies_tenant_id_id_uq" ON "authorization_policies" USING btree ("tenant_id","id");--> statement-breakpoint
 CREATE UNIQUE INDEX "authorization_policies_tenant_key_uq" ON "authorization_policies" USING btree ("tenant_id","policy_key");--> statement-breakpoint
-CREATE UNIQUE INDEX "authorization_roles_tenant_id_id_uq" ON "authorization_roles" USING btree ("tenant_id","id");--> statement-breakpoint
 CREATE UNIQUE INDEX "authorization_roles_scope_key_uq" ON "authorization_roles" USING btree ("tenant_id","role_key");--> statement-breakpoint
 CREATE UNIQUE INDEX "identity_provider_links_issuer_subject_uq" ON "identity_provider_links" USING btree ("issuer","subject");--> statement-breakpoint
 CREATE INDEX "identity_provider_links_actor_idx" ON "identity_provider_links" USING btree ("actor_id","status");--> statement-breakpoint

@@ -2,8 +2,8 @@ import { getTableName } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import * as schema from "./schema.js";
 
-describe("M01 persistence schema", () => {
-  it("registers the foundational contact and account tables", () => {
+describe("service persistence schema", () => {
+  it("registers foundational identity, M01, and M02 tables", () => {
     const names = Object.values(schema).map((table) => getTableName(table));
 
     expect(names).toEqual(
@@ -45,6 +45,11 @@ describe("M01 persistence schema", () => {
         "account_external_identifiers",
         "contact_relationships",
         "account_relationships",
+        "leads",
+        "opportunities",
+        "opportunity_contacts",
+        "sales_pipelines",
+        "sales_pipeline_stages",
       ]),
     );
   });
