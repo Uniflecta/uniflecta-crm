@@ -85,7 +85,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "INSERT INTO accounts (id, tenant_id, legal_name) VALUES ($1, $2, 'Legacy account')",
       [randomUUID(), randomUUID()],
     );
-    await applyMigrations(upgradeDatabasePool, 4, 9);
+    await applyMigrations(upgradeDatabasePool, 4, 11);
   }, 30_000);
 
   afterAll(async () => {
@@ -112,13 +112,14 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const result = await cleanDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(result.rows[0].count).toBe(9);
+    expect(result.rows[0].count).toBe(11);
 
     const requiredTables = [
       "tenants",
       "actors",
       "tenant_memberships",
       "identity_provider_links",
+      "recovery_challenges",
       "local_credentials",
       "authorization_roles",
       "authorization_permissions",
@@ -168,7 +169,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const migrations = await upgradeDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(migrations.rows[0].count).toBe(9);
+    expect(migrations.rows[0].count).toBe(11);
   });
 
   it("enforces tenant-scoped local username uniqueness and composite membership references", async () => {

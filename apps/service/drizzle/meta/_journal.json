@@ -71,6 +71,13 @@
       "when": 1796567657615,
       "tag": "0009_black_red_wolf",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1796568234347,
+      "tag": "0010_busy_lyja",
+      "breakpoints": true
     }
   ]
 }

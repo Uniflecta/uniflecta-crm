@@ -183,6 +183,52 @@ export const identityInvitations = pgTable(
   ],
 );
 
+/** Digest-only, single-use local credential recovery challenge. */
+export const recoveryChallenges = pgTable(
+  "recovery_challenges",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    actorId: uuid("actor_id").notNull(),
+    credentialVersion: integer("credential_version").notNull(),
+    actorSecurityVersion: integer("actor_security_version").notNull(),
+    membershipVersion: integer("membership_version").notNull(),
+    tenantAuthorizationVersion: integer("tenant_authorization_version").notNull(),
+    secretHash: text("secret_hash").notNull(),
+    status: text("status").notNull().default("delivery_pending"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    invalidatedAt: timestamp("invalidated_at", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    foreignKey({
+      name: "recovery_challenges_credential_fk",
+      columns: [table.tenantId, table.actorId],
+      foreignColumns: [localCredentials.tenantId, localCredentials.actorId],
+    }),
+    uniqueIndex("recovery_challenges_pending_actor_uq")
+      .on(table.tenantId, table.actorId)
+      .where(sql`${table.status} IN ('delivery_pending', 'pending')`),
+    uniqueIndex("recovery_challenges_secret_hash_uq").on(table.secretHash),
+    index("recovery_challenges_expiry_idx")
+      .on(table.expiresAt)
+      .where(sql`${table.status} IN ('delivery_pending', 'pending')`),
+    check("recovery_challenges_status_ck", sql`${table.status} IN ('delivery_pending', 'pending', 'consumed', 'invalidated', 'expired')`),
+    check("recovery_challenges_hash_ck", sql`${table.secretHash} ~ '^[0-9a-f]{64}$'`),
+    check("recovery_challenges_credential_version_ck", sql`${table.credentialVersion} > 0`),
+    check("recovery_challenges_actor_security_version_ck", sql`${table.actorSecurityVersion} > 0`),
+    check("recovery_challenges_membership_version_ck", sql`${table.membershipVersion} > 0`),
+    check("recovery_challenges_tenant_authorization_version_ck", sql`${table.tenantAuthorizationVersion} > 0`),
+    check("recovery_challenges_version_positive_ck", sql`${table.version} > 0`),
+    check("recovery_challenges_terminal_time_ck", sql`
+      (${table.status} = 'consumed') = (${table.consumedAt} IS NOT NULL)
+      AND (${table.status} = 'invalidated') = (${table.invalidatedAt} IS NOT NULL)
+    `),
+  ],
+);
+
 export const authorizationRoles = pgTable(
   "authorization_roles",
   {
