@@ -7,9 +7,11 @@
     "node": ">=22.0.0"
   },
   "scripts": {
+    "architecture:check": "pnpm exec depcruise --config .dependency-cruiser.cjs apps/service/src apps/web/src",
+    "architecture:test": "node scripts/test-architecture-rules.mjs",
     "build": "pnpm -r build",
     "dev": "pnpm --parallel --filter @uniflecta-crm/web --filter @uniflecta-crm/service dev",
-    "test": "pnpm -r --filter '!@schemvia/e2e' test",
+    "test": "pnpm architecture:check && pnpm architecture:test && pnpm -r --filter '!@schemvia/e2e' test",
     "test:e2e": "pnpm -r --filter '@schemvia/e2e' test",
     "typecheck": "pnpm -r typecheck"
   },
