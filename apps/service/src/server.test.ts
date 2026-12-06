@@ -130,6 +130,46 @@ describe("createApplication", () => {
     await app.close();
   });
 
+  it("publishes a deterministic OpenAPI contract for only implemented public routes", async () => {
+    const app = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: securityDependencies(),
+      tenantRoutes,
+      logger: false,
+    });
+
+    const first = await app.inject({ method: "GET", url: "/openapi.json" });
+    const second = await app.inject({ method: "GET", url: "/openapi.json" });
+    const contract = first.json();
+
+    expect(first.statusCode).toBe(200);
+    expect(first.headers["content-type"]).toContain("application/json");
+    expect(contract.openapi).toBe("3.0.3");
+    expect(contract.info).toMatchObject({
+      title: "Uniflecta CRM API",
+      version: "1.0.0",
+    });
+    expect(Object.keys(contract.paths).sort()).toEqual([
+      "/health/live",
+      "/health/ready",
+    ]);
+    expect(contract.paths["/health/live"].get).toMatchObject({
+      operationId: "getHealthLive",
+      tags: ["health"],
+      responses: { "200": expect.any(Object) },
+    });
+    expect(contract.paths["/health/ready"].get).toMatchObject({
+      operationId: "getHealthReady",
+      responses: {
+        "200": expect.any(Object),
+        "503": expect.any(Object),
+      },
+    });
+    expect(second.body).toBe(first.body);
+    expect(first.body).not.toContain("contacts");
+    await app.close();
+  });
+
   it("returns a sanitized client error for invalid request data", async () => {
     const app = createApplication({
       database: { ping: async () => undefined, close: async () => undefined },

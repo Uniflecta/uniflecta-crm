@@ -2,6 +2,7 @@ import Fastify, {
   type FastifyInstance,
   type FastifyPluginAsync,
 } from "fastify";
+import swagger from "@fastify/swagger";
 import {
   Type,
   TypeBoxValidatorCompiler,
@@ -61,6 +62,37 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
     },
   }).setValidatorCompiler(TypeBoxValidatorCompiler);
 
+  void app.register(swagger, {
+    openapi: {
+      info: {
+        title: "Uniflecta CRM API",
+        version: "1.0.0",
+        description:
+          "Runtime-generated contract. Business API operations use the /api/v1 path prefix; operational health endpoints are unversioned.",
+      },
+      servers: [{ url: "/", description: "Current service origin" }],
+      tags: [{ name: "health", description: "Service health operations" }],
+    },
+    transform: ({ schema, url }) => {
+      const live = url.endsWith("/health/live");
+      const ready = url.endsWith("/health/ready");
+      if (!live && !ready) {
+        // Do not publish arbitrary internal/plugin routes without explicit
+        // public-contract and security review.
+        return { schema: { ...schema, hide: true }, url };
+      }
+
+      return {
+        schema: {
+          ...schema,
+          tags: ["health"],
+          operationId: live ? "getHealthLive" : "getHealthReady",
+        },
+        url,
+      };
+    },
+  });
+
   app.decorateRequest("actorContext", null);
   app.decorateRequest("operationContext", null);
 
@@ -113,81 +145,103 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
     await options.database.close();
   });
 
-  app.get(
-    "/health/live",
-    { schema: { response: { 200: liveResponse } } },
-    async () => ({ status: "ok" as const }),
-  );
-
-  app.get(
-    "/health/ready",
-    {
-      schema: {
-        response: {
-          200: readinessResponse,
-          503: readinessResponse,
+  app.register(async (api) => {
+    api.get(
+      "/health/live",
+      {
+        schema: {
+          tags: ["health"],
+          operationId: "getHealthLive",
+          summary: "Check whether the service process is alive",
+          description:
+            "Unauthenticated liveness probe; no application data is returned.",
+          response: { 200: liveResponse },
         },
       },
-    },
-    async (_request, reply) => {
-      try {
-        await options.database.ping();
-        return reply.status(200).send({ status: "ready" as const });
-      } catch {
-        return reply.status(503).send({ status: "not_ready" as const });
-      }
-    },
-  );
+      async () => ({ status: "ok" as const }),
+    );
 
-  const registerTenantRoutes = (routes: FastifyPluginAsync) => {
-    app.register(async (secured) => {
-      secured.addHook("preHandler", async (request) => {
-        request.actorContext = await resolveActorContext(
-          request,
-          options.security.allowTestIdentityHeader
-            ? {
-                async authenticate(testRequest) {
-                  const subject = testRequest.headers["x-test-subject-id"];
-                  if (typeof subject !== "string") return null;
-                  return {
-                    contractVersion: "m09.v1",
-                    issuer: "urn:uniflecta:test-identity",
-                    subjectId: subject,
-                  };
-                },
-              }
-            : options.security.identityProvider,
-          options.security.membershipResolver,
-        );
-        request.operationContext = createOperationContext(
-          request.id,
-          request.actorContext,
-        );
+    api.get(
+      "/health/ready",
+      {
+        schema: {
+          tags: ["health"],
+          operationId: "getHealthReady",
+          summary: "Check whether the service is ready",
+          description:
+            "Unauthenticated readiness probe; database errors are not exposed.",
+          response: {
+            200: readinessResponse,
+            503: readinessResponse,
+          },
+        },
+      },
+      async (_request, reply) => {
+        try {
+          await options.database.ping();
+          return reply.status(200).send({ status: "ready" as const });
+        } catch {
+          return reply.status(503).send({ status: "not_ready" as const });
+        }
+      },
+    );
+
+    const registerTenantRoutes = (routes: FastifyPluginAsync) => {
+      api.register(async (secured) => {
+        secured.addHook("preHandler", async (request) => {
+          request.actorContext = await resolveActorContext(
+            request,
+            options.security.allowTestIdentityHeader
+              ? {
+                  async authenticate(testRequest) {
+                    const subject = testRequest.headers["x-test-subject-id"];
+                    if (typeof subject !== "string") return null;
+                    return {
+                      contractVersion: "m09.v1",
+                      issuer: "urn:uniflecta:test-identity",
+                      subjectId: subject,
+                    };
+                  },
+                }
+              : options.security.identityProvider,
+            options.security.membershipResolver,
+          );
+          request.operationContext = createOperationContext(
+            request.id,
+            request.actorContext,
+          );
+        });
+        await secured.register(routes);
       });
-      await secured.register(routes);
-    });
-  };
+    };
 
-  if (options.tenantRoutes) {
-    registerTenantRoutes(options.tenantRoutes);
-  }
+    if (options.tenantRoutes) {
+      registerTenantRoutes(options.tenantRoutes);
+    }
 
-  const m02Readiness = options.security.m02Readiness;
-  if (
-    options.m02Routes &&
-    m02Readiness?.identityProviderConfigured === true &&
-    m02Readiness.activeMembershipResolverConfigured === true &&
-    m02Readiness.authorizationPolicyConfigured === true
-  ) {
-    registerTenantRoutes(options.m02Routes);
-  }
+    const m02Readiness = options.security.m02Readiness;
+    if (
+      options.m02Routes &&
+      m02Readiness?.identityProviderConfigured === true &&
+      m02Readiness.activeMembershipResolverConfigured === true &&
+      m02Readiness.authorizationPolicyConfigured === true
+    ) {
+      registerTenantRoutes(options.m02Routes);
+    }
 
-  app.setNotFoundHandler((_request, reply) =>
-    reply.status(404).send({
-      error: "The requested resource was not found.",
-      code: "NOT_FOUND",
-    }),
-  );
+    api.setNotFoundHandler((_request, reply) =>
+      reply.status(404).send({
+        error: "The requested resource was not found.",
+        code: "NOT_FOUND",
+      }),
+    );
+
+    api.get(
+      "/openapi.json",
+      { schema: { hide: true } },
+      async () => app.swagger(),
+    );
+  });
 
   return app;
 }
