@@ -54,6 +54,13 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
   }
 
   app.setErrorHandler((error, request, reply) => {
+    if (isRequestValidationError(error)) {
+      return reply.status(400).send({
+        error: "The request is invalid.",
+        code: "VALIDATION_ERROR",
+      });
+    }
+
     if (error instanceof RequestContextError) {
       return reply.status(error.statusCode).send({
         error: error.message,
@@ -144,4 +151,22 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
   );
 
   return app;
+}
+
+function isRequestValidationError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const candidate = error as Record<string, unknown>;
+  if (
+    candidate.code === "FST_ERR_CTP_INVALID_JSON_BODY" ||
+    candidate.code === "FST_ERR_CTP_EMPTY_JSON_BODY"
+  ) {
+    return true;
+  }
+  return (
+    candidate.statusCode === 400 &&
+    Array.isArray(candidate.validation) &&
+    ["body", "params", "querystring", "headers"].includes(
+      String(candidate.validationContext),
+    )
+  );
 }

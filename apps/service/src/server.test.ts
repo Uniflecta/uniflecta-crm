@@ -1,4 +1,5 @@
 import type { FastifyPluginAsync } from "fastify";
+import { Type } from "@fastify/type-provider-typebox";
 import { describe, expect, it, vi } from "vitest";
 import {
   denyAllAuthorization,
@@ -54,6 +55,25 @@ const operationContextRoutes: FastifyPluginAsync = async (app) => {
   app.get("/operation-context", async (request) => request.operationContext);
 };
 
+const validationRoutes: FastifyPluginAsync = async (app) => {
+  app.post(
+    "/validation",
+    {
+      schema: {
+        body: Type.Object({ value: Type.String() }),
+        response: {
+          200: Type.Object({ accepted: Type.Literal(true) }),
+          400: Type.Object({
+            error: Type.Literal("The request is invalid."),
+            code: Type.Literal("VALIDATION_ERROR"),
+          }),
+        },
+      },
+    },
+    async () => ({ accepted: true as const }),
+  );
+};
+
 describe("createApplication", () => {
   it("closes the database pool when the app shuts down", async () => {
     const close = vi.fn(async () => undefined);
@@ -85,6 +105,43 @@ describe("createApplication", () => {
     expect(ready.statusCode).toBe(503);
     expect(ready.json()).toEqual({ status: "not_ready" });
     expect(ready.body).not.toContain("sensitive");
+    await app.close();
+  });
+
+  it("returns a sanitized client error for invalid request data", async () => {
+    const app = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: securityDependencies(),
+      tenantRoutes: validationRoutes,
+      logger: false,
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/validation",
+      headers: { "content-type": "application/json", "x-tenant-id": tenantId },
+      payload: { value: 42, secret: "must-not-be-echoed" },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toEqual({
+      error: "The request is invalid.",
+      code: "VALIDATION_ERROR",
+    });
+    expect(response.body).not.toContain("must-not-be-echoed");
+    expect(response.body).not.toContain("validation");
+
+    const malformedJson = await app.inject({
+      method: "POST",
+      url: "/validation",
+      headers: { "content-type": "application/json", "x-tenant-id": tenantId },
+      payload: "{",
+    });
+    expect(malformedJson.statusCode).toBe(400);
+    expect(malformedJson.json()).toEqual({
+      error: "The request is invalid.",
+      code: "VALIDATION_ERROR",
+    });
     await app.close();
   });
 
