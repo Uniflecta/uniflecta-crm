@@ -85,7 +85,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "INSERT INTO accounts (id, tenant_id, legal_name) VALUES ($1, $2, 'Legacy account')",
       [randomUUID(), randomUUID()],
     );
-    await applyMigrations(upgradeDatabasePool, 4, 11);
+    await applyMigrations(upgradeDatabasePool, 4, 13);
   }, 30_000);
 
   afterAll(async () => {
@@ -112,12 +112,13 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const result = await cleanDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(result.rows[0].count).toBe(11);
+    expect(result.rows[0].count).toBe(13);
 
     const requiredTables = [
       "tenants",
       "actors",
       "tenant_memberships",
+      "audit_events",
       "identity_provider_links",
       "recovery_challenges",
       "local_credentials",
@@ -169,7 +170,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const migrations = await upgradeDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(migrations.rows[0].count).toBe(11);
+    expect(migrations.rows[0].count).toBe(13);
   });
 
   it("enforces tenant-scoped local username uniqueness and composite membership references", async () => {
@@ -416,6 +417,122 @@ describeIfDatabase("PostgreSQL migrations", () => {
       );
     } finally {
       await connection.query("ROLLBACK");
+      connection.release();
+    }
+  });
+
+  it("enforces audit event scope, bounded shape, stable identity, and append-only behavior", async () => {
+    const tenantId = randomUUID();
+    const eventId = randomUUID();
+    const event = {
+      eventId,
+      schemaVersion: 1,
+      eventType: "record.updated",
+      category: "record",
+      operation: "updated",
+      scopeKind: "tenant",
+      tenantId,
+      subjectType: "contact",
+      subjectId: randomUUID(),
+      occurredAt: new Date(),
+      actorKind: "user",
+      actorId: randomUUID(),
+      executionKind: "interactive",
+      sourceKind: "web",
+      outcomeStatus: "success",
+    };
+
+    await cleanDatabasePool.query(
+      "INSERT INTO tenants (id, name) VALUES ($1, 'Audit tenant')",
+      [tenantId],
+    );
+    await cleanDatabasePool.query(
+      `INSERT INTO audit_events (
+        event_id, schema_version, event_type, category, operation, scope_kind,
+        tenant_id, subject_type, subject_id, occurred_at, actor_kind, actor_id,
+        execution_kind, source_kind, outcome_status
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+      Object.values(event),
+    );
+
+    await expect(cleanDatabasePool.query(
+      `INSERT INTO audit_events (
+        event_id, schema_version, event_type, category, operation, scope_kind,
+        tenant_id, subject_type, subject_id, occurred_at, actor_kind, actor_id,
+        execution_kind, source_kind, outcome_status
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+      Object.values(event),
+    )).rejects.toMatchObject({ code: "23505" });
+
+    const invalidEvents = [
+      { ...event, eventId: randomUUID(), schemaVersion: 0 },
+      { ...event, eventId: randomUUID(), category: "not_registered" },
+      { ...event, eventId: randomUUID(), scopeKind: "tenant", tenantId: null },
+      { ...event, eventId: randomUUID(), scopeKind: "platform", tenantId },
+      { ...event, eventId: randomUUID(), actorKind: "anonymous", actorId: randomUUID() },
+      { ...event, eventId: randomUUID(), details: JSON.stringify({ oversized: "x".repeat(33_000) }) },
+    ];
+    for (const invalid of invalidEvents) {
+      await expect(cleanDatabasePool.query(
+        `INSERT INTO audit_events (
+          event_id, schema_version, event_type, category, operation, scope_kind,
+          tenant_id, subject_type, subject_id, occurred_at, actor_kind, actor_id,
+          execution_kind, source_kind, outcome_status, details
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb)`,
+        [
+          invalid.eventId,
+          invalid.schemaVersion,
+          invalid.eventType,
+          invalid.category,
+          invalid.operation,
+          invalid.scopeKind,
+          invalid.tenantId,
+          invalid.subjectType,
+          invalid.subjectId,
+          invalid.occurredAt,
+          invalid.actorKind,
+          invalid.actorId,
+          invalid.executionKind,
+          invalid.sourceKind,
+          invalid.outcomeStatus,
+          "details" in invalid ? invalid.details : "{}",
+        ],
+      )).rejects.toMatchObject({ code: "23514" });
+    }
+
+    await expect(cleanDatabasePool.query(
+      `INSERT INTO audit_events (
+        event_id, schema_version, event_type, category, operation, scope_kind,
+        tenant_id, subject_type, subject_id, occurred_at, actor_kind, actor_id,
+        execution_kind, source_kind, outcome_status
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+      [randomUUID(), ...Object.values(event).slice(1).map((value, index) => index === 5 ? randomUUID() : value)],
+    )).rejects.toMatchObject({ code: "23503" });
+
+    // Historical actor IDs are opaque attribution, not FKs to mutable memberships.
+    const stored = await cleanDatabasePool.query(
+      "SELECT actor_id FROM audit_events WHERE event_id = $1",
+      [eventId],
+    );
+    expect(stored.rows[0].actor_id).toBe(event.actorId);
+
+    const connection = await cleanDatabasePool.connect();
+    try {
+      await connection.query("BEGIN");
+      await connection.query("SAVEPOINT audit_immutable_update");
+      await expect(connection.query("UPDATE audit_events SET operation = 'deleted' WHERE event_id = $1", [eventId]))
+        .rejects.toMatchObject({ code: "55000" });
+      await connection.query("ROLLBACK TO SAVEPOINT audit_immutable_update");
+      await connection.query("SAVEPOINT audit_immutable_delete");
+      await expect(connection.query("DELETE FROM audit_events WHERE event_id = $1", [eventId]))
+        .rejects.toMatchObject({ code: "55000" });
+      await connection.query("ROLLBACK TO SAVEPOINT audit_immutable_delete");
+      await connection.query("SAVEPOINT audit_immutable_truncate");
+      await expect(connection.query("TRUNCATE audit_events"))
+        .rejects.toMatchObject({ code: "55000" });
+      await connection.query("ROLLBACK TO SAVEPOINT audit_immutable_truncate");
+      await connection.query("COMMIT");
+    } finally {
       connection.release();
     }
   });

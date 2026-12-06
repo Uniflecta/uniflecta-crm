@@ -24,6 +24,7 @@ describe("M01 persistence schema", () => {
         "access_grants",
         "security_sessions",
         "service_identities",
+        "audit_events",
         "teams",
         "business_units",
         "team_memberships",

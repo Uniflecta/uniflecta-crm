@@ -1162,3 +1162,103 @@ export const accountRelationships = pgTable(
     ),
   ],
 );
+
+/**
+ * Append-only audit evidence. Actor and subject references are intentionally
+ * opaque and have no FK to mutable identity/business rows, so history survives
+ * membership changes and governed identity disposal.
+ */
+export const auditEvents = pgTable(
+  "audit_events",
+  {
+    eventId: uuid("event_id").primaryKey(),
+    schemaVersion: integer("schema_version").notNull(),
+    eventType: text("event_type").notNull(),
+    category: text("category").notNull(),
+    operation: text("operation").notNull(),
+    scopeKind: text("scope_kind").notNull(),
+    tenantId: uuid("tenant_id"),
+    subjectType: text("subject_type").notNull(),
+    subjectId: text("subject_id").notNull(),
+    occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull(),
+    recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull().defaultNow(),
+    effectiveAt: timestamp("effective_at", { withTimezone: true }),
+    actorKind: text("actor_kind").notNull(),
+    actorId: text("actor_id"),
+    executionKind: text("execution_kind").notNull(),
+    executionId: text("execution_id"),
+    delegatedByActorId: text("delegated_by_actor_id"),
+    sourceKind: text("source_kind").notNull(),
+    outcomeStatus: text("outcome_status").notNull(),
+    reasonCode: text("reason_code"),
+    definitionVersions: jsonb("definition_versions").$type<readonly Record<string, unknown>[]>().notNull().default([]),
+    causationId: uuid("causation_id"),
+    correlationId: uuid("correlation_id"),
+    requestId: text("request_id"),
+    changes: jsonb("changes").$type<readonly Record<string, unknown>[]>().notNull().default([]),
+    details: jsonb("details").$type<Record<string, unknown>>().notNull().default({}),
+  },
+  (table) => [
+    foreignKey({
+      name: "audit_events_tenant_fk",
+      columns: [table.tenantId],
+      foreignColumns: [tenants.id],
+    }),
+    index("audit_events_tenant_recorded_idx").on(table.tenantId, table.recordedAt, table.eventId),
+    index("audit_events_tenant_category_recorded_idx").on(table.tenantId, table.category, table.recordedAt, table.eventId),
+    index("audit_events_tenant_subject_recorded_idx").on(table.tenantId, table.subjectType, table.subjectId, table.recordedAt, table.eventId),
+    index("audit_events_tenant_actor_recorded_idx").on(table.tenantId, table.actorKind, table.actorId, table.recordedAt, table.eventId),
+    index("audit_events_tenant_correlation_idx").on(table.tenantId, table.correlationId),
+    check("audit_events_schema_version_ck", sql`${table.schemaVersion} > 0`),
+    check("audit_events_event_type_ck", sql`length(${table.eventType}) <= 128 AND ${table.eventType} ~ '^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$'`),
+    check("audit_events_category_ck", sql`${table.category} IN ('record', 'relationship', 'lifecycle', 'identity', 'authorization', 'administration', 'configuration', 'integration', 'bulk', 'workflow', 'approval', 'rule', 'audit_access', 'security')`),
+    check("audit_events_operation_ck", sql`length(${table.operation}) BETWEEN 1 AND 128 AND ${table.operation} ~ '^[a-z][a-z0-9_]*$'`),
+    check("audit_events_scope_ck", sql`
+      ((${table.scopeKind} = 'tenant') AND ${table.tenantId} IS NOT NULL)
+      OR ((${table.scopeKind} = 'platform') AND ${table.tenantId} IS NULL)
+    `),
+    check("audit_events_subject_bounds_ck", sql`
+      length(${table.subjectType}) BETWEEN 1 AND 128
+      AND length(${table.subjectId}) BETWEEN 1 AND 256
+    `),
+    check("audit_events_actor_ck", sql`
+      ${table.actorKind} IN ('user', 'service', 'external', 'anonymous')
+      AND ((${table.actorKind} = 'anonymous') = (${table.actorId} IS NULL))
+      AND (${table.actorId} IS NULL OR length(${table.actorId}) BETWEEN 1 AND 256)
+    `),
+    check("audit_events_execution_ck", sql`
+      ${table.executionKind} IN ('interactive', 'delegated', 'service', 'external', 'system')
+      AND (${table.executionId} IS NULL OR length(${table.executionId}) BETWEEN 1 AND 256)
+      AND (${table.delegatedByActorId} IS NULL OR length(${table.delegatedByActorId}) BETWEEN 1 AND 256)
+    `),
+    check("audit_events_source_kind_ck", sql`${table.sourceKind} IN ('web', 'api', 'import', 'integration', 'workflow', 'admin', 'system')`),
+    check("audit_events_outcome_ck", sql`${table.outcomeStatus} IN ('success', 'failure', 'denied')`),
+    check("audit_events_reason_code_ck", sql`${table.reasonCode} IS NULL OR (${table.reasonCode} ~ '^[a-z][a-z0-9_.-]*$' AND length(${table.reasonCode}) <= 96)`),
+    check("audit_events_request_id_ck", sql`${table.requestId} IS NULL OR length(${table.requestId}) <= 128`),
+    check("audit_events_json_shapes_ck", sql`
+      CASE
+        WHEN jsonb_typeof(${table.definitionVersions}) = 'array'
+          AND jsonb_typeof(${table.changes}) = 'array'
+          AND jsonb_typeof(${table.details}) = 'object'
+        THEN jsonb_array_length(${table.definitionVersions}) <= 32
+          AND jsonb_array_length(${table.changes}) <= 100
+        ELSE false
+      END
+    `),
+    check("audit_events_payload_size_ck", sql`octet_length(jsonb_build_object(
+      'schemaVersion', ${table.schemaVersion}, 'eventId', ${table.eventId},
+      'eventType', ${table.eventType}, 'category', ${table.category},
+      'operation', ${table.operation}, 'scopeKind', ${table.scopeKind},
+      'tenantId', ${table.tenantId}, 'subjectType', ${table.subjectType},
+      'subjectId', ${table.subjectId}, 'occurredAt', ${table.occurredAt},
+      'recordedAt', ${table.recordedAt}, 'effectiveAt', ${table.effectiveAt},
+      'actorKind', ${table.actorKind}, 'actorId', ${table.actorId},
+      'executionKind', ${table.executionKind}, 'executionId', ${table.executionId},
+      'delegatedByActorId', ${table.delegatedByActorId}, 'sourceKind', ${table.sourceKind},
+      'outcomeStatus', ${table.outcomeStatus}, 'reasonCode', ${table.reasonCode},
+      'definitionVersions', ${table.definitionVersions}, 'causationId', ${table.causationId},
+      'correlationId', ${table.correlationId}, 'requestId', ${table.requestId},
+      'changes', ${table.changes}, 'details', ${table.details}
+    )::text) <= 32768`),
+  ],
+);
