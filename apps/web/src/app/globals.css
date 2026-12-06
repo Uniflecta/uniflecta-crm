@@ -1,0 +1,258 @@
+:root {
+  color-scheme: light;
+  --ink: #172a26;
+  --muted: #64746e;
+  --accent: #147d63;
+  --accent-soft: #e6f4ed;
+  --line: #e4e9e5;
+  --surface: #ffffff;
+  --canvas: #f5f7f4;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  min-height: 100%;
+  background: var(--canvas);
+}
+
+body {
+  margin: 0;
+  color: var(--ink);
+  font-family: "Avenir Next", Avenir, "Segoe UI", sans-serif;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.workbench {
+  width: min(1120px, calc(100% - 64px));
+  min-height: 100vh;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.topbar {
+  height: 88px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  font-family: "Avenir Next", Avenir, "Segoe UI", sans-serif;
+  font-size: 19px;
+  font-weight: 800;
+  letter-spacing: -0.7px;
+}
+
+.brand-mark {
+  width: 31px;
+  height: 31px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px 10px 10px 3px;
+  color: white;
+  background: var(--accent);
+  font-size: 21px;
+  line-height: 1;
+}
+
+.workspace-label,
+.eyebrow,
+.page-footer {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1.5px;
+}
+
+.workspace-label {
+  color: #788780;
+}
+
+.hero {
+  max-width: 720px;
+  padding: 92px 0 56px;
+}
+
+.eyebrow {
+  margin: 0 0 18px;
+  color: var(--accent);
+}
+
+h1,
+h2 {
+  font-family: "Avenir Next", Avenir, "Segoe UI", sans-serif;
+}
+
+h1 {
+  max-width: 650px;
+  margin: 0;
+  font-size: clamp(42px, 6vw, 68px);
+  font-weight: 600;
+  letter-spacing: -3.5px;
+  line-height: 1.08;
+}
+
+.hero-copy {
+  max-width: 510px;
+  margin: 21px 0 26px;
+  color: var(--muted);
+  font-size: 17px;
+  line-height: 1.7;
+}
+
+.build-status {
+  width: fit-content;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 13px;
+  border: 1px solid #d5e9dd;
+  border-radius: 999px;
+  color: #24634f;
+  background: var(--accent-soft);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.status-dot,
+.state-indicator {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: #35a37d;
+}
+
+.module-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.module-card {
+  min-height: 246px;
+  padding: 25px 27px 22px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: 0 8px 26px rgb(34 61 48 / 3%);
+  transition: border-color 160ms ease, transform 160ms ease;
+}
+
+.module-card:hover {
+  transform: translateY(-2px);
+  border-color: #b7d5c7;
+}
+
+.card-topline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.module-number {
+  color: #8a9992;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+
+.card-arrow {
+  color: #91a29a;
+  font-size: 18px;
+}
+
+.module-card h2 {
+  margin: 28px 0 8px;
+  font-size: 23px;
+  font-weight: 700;
+  letter-spacing: -0.8px;
+}
+
+.module-description {
+  max-width: 390px;
+  min-height: 48px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.module-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 21px;
+  color: #60736a;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.state-indicator {
+  width: 6px;
+  height: 6px;
+  background: #d7a64e;
+}
+
+.page-footer {
+  display: flex;
+  justify-content: space-between;
+  margin-top: auto;
+  padding: 28px 0 24px;
+  color: #95a19b;
+  font-size: 9px;
+  letter-spacing: 1.2px;
+}
+
+@media (max-width: 640px) {
+  .workbench {
+    width: min(100% - 36px, 480px);
+  }
+
+  .topbar {
+    height: 72px;
+  }
+
+  .workspace-label {
+    font-size: 8px;
+    letter-spacing: 1px;
+  }
+
+  .hero {
+    padding: 72px 0 38px;
+  }
+
+  h1 {
+    letter-spacing: -2px;
+  }
+
+  .module-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .module-card {
+    min-height: 220px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}

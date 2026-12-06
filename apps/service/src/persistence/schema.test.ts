@@ -1,0 +1,31 @@
+import { getTableName } from "drizzle-orm";
+import { describe, expect, it } from "vitest";
+import * as schema from "./schema.js";
+
+describe("M01 persistence schema", () => {
+  it("registers the foundational contact and account tables", () => {
+    const names = Object.values(schema).map((table) => getTableName(table));
+
+    expect(names).toEqual(
+      expect.arrayContaining([
+        "accounts",
+        "contacts",
+        "account_addresses",
+        "contact_addresses",
+        "contact_emails",
+        "contact_phones",
+        "contact_profiles",
+        "contact_account_affiliations",
+        "contact_classifications",
+        "account_classifications",
+        "contact_tags",
+        "account_tags",
+        "contact_consent_events",
+        "contact_external_identifiers",
+        "account_external_identifiers",
+        "contact_relationships",
+        "account_relationships",
+      ]),
+    );
+  });
+});
