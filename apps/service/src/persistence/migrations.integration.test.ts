@@ -5,10 +5,12 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { readMigrationFiles } from "drizzle-orm/migrator";
 import { Pool } from "pg";
+import { Type } from "@fastify/type-provider-typebox";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDatabase } from "./database.js";
 import type { ServiceConfig } from "../config.js";
 import { createOperationContext } from "../security/operation-context.js";
+import { AuditAppendService, AuditCaptureError, AuditEventRegistry } from "../modules/audit/append.js";
 import * as schema from "./schema.js";
 
 const databaseUrl = process.env.MIGRATION_TEST_DATABASE_URL;
@@ -279,6 +281,108 @@ describeIfDatabase("PostgreSQL migrations", () => {
           lock_timeout: "5s",
         });
       });
+    } finally {
+      await database.close();
+    }
+  });
+
+  it("commits audit evidence with its mutation and rolls both back on append failure", async () => {
+    const isolatedDatabaseUrl = new URL(databaseUrl!);
+    isolatedDatabaseUrl.pathname = `/${databaseName}`;
+    const config: ServiceConfig = {
+      environment: "test",
+      databaseUrl: isolatedDatabaseUrl.toString(),
+      host: "127.0.0.1",
+      port: 3001,
+      poolMax: 1,
+      connectionTimeoutMs: 5_000,
+      statementTimeoutMs: 30_000,
+      lockTimeoutMs: 5_000,
+      allowTestIdentityHeader: false,
+      localAuthenticationEnabled: false,
+      localAuthenticationMinimumPasswordLength: 15,
+      oidc: null,
+    };
+    const database = createDatabase(config);
+    const tenantId = randomUUID();
+    const actorId = randomUUID();
+    const committedMutationId = randomUUID();
+    const rolledBackMutationId = randomUUID();
+    const eventId = randomUUID();
+    const context = createOperationContext("audit-append-integration-test", {
+      contractVersion: "m09.v1",
+      issuer: "integration-test-issuer",
+      subjectId: "integration-test-subject",
+      actorId,
+      tenantId,
+      membershipId: randomUUID(),
+    });
+    const append = new AuditAppendService(new AuditEventRegistry([{
+      eventType: "test.recorded",
+      category: "record",
+      operation: "created",
+      subjectType: "test_record",
+      sourceKind: "api",
+      detailsSchema: Type.Object({}, { additionalProperties: false }),
+    }]));
+    const createDraft = (subjectId: string) => ({
+      eventType: "test.recorded",
+      eventId,
+      occurredAt: "2020-01-02T03:04:05.000Z",
+      subjectId,
+      outcomeStatus: "success" as const,
+      details: {},
+    });
+
+    try {
+      await database.transaction(context, async (transaction) => {
+        await transaction.insert(schema.tenants).values({ id: tenantId, name: "Audit test scope" });
+        await transaction.insert(schema.contacts).values({
+          id: committedMutationId,
+          tenantId,
+          givenName: "Commit together",
+        });
+        await append.append(transaction, context, createDraft(committedMutationId));
+      });
+
+      const committedRows = await database.transaction(context, async (transaction) => {
+        const [contact] = await transaction.select({ id: schema.contacts.id })
+          .from(schema.contacts).where(eq(schema.contacts.id, committedMutationId));
+        const [event] = await transaction.select({
+          eventId: schema.auditEvents.eventId,
+          recordedAt: schema.auditEvents.recordedAt,
+          occurredAt: schema.auditEvents.occurredAt,
+          tenantId: schema.auditEvents.tenantId,
+          actorId: schema.auditEvents.actorId,
+        }).from(schema.auditEvents).where(eq(schema.auditEvents.eventId, eventId));
+        return { contact, event };
+      });
+      expect(committedRows.contact).toEqual({ id: committedMutationId });
+      expect(committedRows.event).toMatchObject({ eventId, tenantId, actorId });
+      expect(committedRows.event.recordedAt).toBeInstanceOf(Date);
+      expect(committedRows.event.occurredAt.toISOString()).toBe("2020-01-02T03:04:05.000Z");
+      expect(committedRows.event.recordedAt.getTime()).toBeGreaterThan(
+        committedRows.event.occurredAt.getTime(),
+      );
+
+      await expect(database.transaction(context, async (transaction) => {
+        await transaction.insert(schema.contacts).values({
+          id: rolledBackMutationId,
+          tenantId,
+          givenName: "Rollback together",
+        });
+        await append.append(transaction, context, createDraft(rolledBackMutationId));
+      })).rejects.toMatchObject({ code: "AUDIT_EVENT_DUPLICATE_CONFLICT" });
+
+      const rolledBackRows = await database.transaction(context, async (transaction) => {
+        const contacts = await transaction.select({ id: schema.contacts.id })
+          .from(schema.contacts).where(eq(schema.contacts.id, rolledBackMutationId));
+        const events = await transaction.select({ eventId: schema.auditEvents.eventId })
+          .from(schema.auditEvents).where(eq(schema.auditEvents.eventId, eventId));
+        return { contacts, events };
+      });
+      expect(rolledBackRows.contacts).toEqual([]);
+      expect(rolledBackRows.events).toHaveLength(1);
     } finally {
       await database.close();
     }
