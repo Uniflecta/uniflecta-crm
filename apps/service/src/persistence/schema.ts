@@ -59,6 +59,8 @@ export const tenantMemberships = pgTable(
       .notNull()
       .references(() => actors.id),
     status: text("status").notNull().default("active"),
+    membershipType: text("membership_type").notNull().default("standard"),
+    guestExpiresAt: timestamp("guest_expires_at", { withTimezone: true }),
     effectiveFrom: timestamp("effective_from", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -84,6 +86,8 @@ export const tenantMemberships = pgTable(
     ),
     index("tenant_memberships_actor_idx").on(table.actorId, table.status),
     check("tenant_memberships_status_ck", sql`${table.status} IN ('invited', 'active', 'suspended', 'expired', 'revoked')`),
+    check("tenant_memberships_type_ck", sql`${table.membershipType} IN ('standard', 'guest')`),
+    check("tenant_memberships_guest_expiry_ck", sql`(${table.membershipType} = 'guest') = (${table.guestExpiresAt} IS NOT NULL)`),
     check("tenant_memberships_effective_period_ck", sql`${table.effectiveUntil} IS NULL OR ${table.effectiveUntil} > ${table.effectiveFrom}`),
     check("tenant_memberships_version_positive_ck", sql`${table.version} > 0`),
   ],
@@ -761,6 +765,65 @@ export const teamMemberships = pgTable(
     check("team_memberships_status_ck", sql`${table.status} IN ('active', 'suspended', 'expired', 'revoked')`),
     check("team_memberships_effective_period_ck", sql`${table.effectiveUntil} IS NULL OR ${table.effectiveUntil} > ${table.effectiveFrom}`),
     check("team_memberships_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/** Versioned, effective-dated links from a tenant membership to one org node. */
+export const membershipOrganizationAssignments = pgTable(
+  "membership_organization_assignments",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    membershipId: uuid("membership_id").notNull(),
+    organizationKind: text("organization_kind").notNull(),
+    organizationId: uuid("organization_id").notNull(),
+    status: text("status").notNull().default("active"),
+    effectiveFrom: timestamp("effective_from", { withTimezone: true }).notNull(),
+    effectiveUntil: timestamp("effective_until", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+    createdByActorId: uuid("created_by_actor_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("membership_organization_assignments_tenant_id_id_uq").on(table.tenantId, table.id),
+    index("membership_organization_assignments_lookup_idx").on(table.tenantId, table.membershipId, table.status, table.effectiveFrom),
+    foreignKey({ name: "membership_organization_assignments_membership_fk", columns: [table.tenantId, table.membershipId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.id] }),
+    foreignKey({ name: "membership_organization_assignments_grantor_fk", columns: [table.tenantId, table.createdByActorId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId] }),
+    check("membership_organization_assignments_kind_ck", sql`${table.organizationKind} IN ('team', 'business_unit', 'department', 'territory')`),
+    check("membership_organization_assignments_status_ck", sql`${table.status} IN ('active', 'ended', 'revoked', 'expired')`),
+    check("membership_organization_assignments_period_ck", sql`${table.effectiveUntil} IS NULL OR ${table.effectiveUntil} > ${table.effectiveFrom}`),
+    check("membership_organization_assignments_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/** Explicit guest-only resource/action grants. No rows means no guest access. */
+export const guestMembershipScopes = pgTable(
+  "guest_membership_scopes",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    membershipId: uuid("membership_id").notNull(),
+    resourceType: text("resource_type").notNull(),
+    action: text("action").notNull(),
+    status: text("status").notNull().default("active"),
+    effectiveFrom: timestamp("effective_from", { withTimezone: true }).notNull(),
+    effectiveUntil: timestamp("effective_until", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+    createdByActorId: uuid("created_by_actor_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("guest_membership_scopes_tenant_id_id_uq").on(table.tenantId, table.id),
+    index("guest_membership_scopes_lookup_idx").on(table.tenantId, table.membershipId, table.status, table.effectiveFrom),
+    foreignKey({ name: "guest_membership_scopes_membership_fk", columns: [table.tenantId, table.membershipId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.id] }),
+    foreignKey({ name: "guest_membership_scopes_grantor_fk", columns: [table.tenantId, table.createdByActorId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId] }),
+    check("guest_membership_scopes_resource_ck", sql`${table.resourceType} ~ '^[a-z][a-z0-9._-]{0,63}$'`),
+    check("guest_membership_scopes_action_ck", sql`${table.action} ~ '^[a-z][a-z0-9._:-]{0,63}$'`),
+    check("guest_membership_scopes_status_ck", sql`${table.status} IN ('active', 'revoked', 'expired')`),
+    check("guest_membership_scopes_period_ck", sql`${table.effectiveUntil} IS NULL OR ${table.effectiveUntil} > ${table.effectiveFrom}`),
+    check("guest_membership_scopes_version_positive_ck", sql`${table.version} > 0`),
   ],
 );
 

@@ -30,6 +30,8 @@ describe("service persistence schema", () => {
         "departments",
         "territories",
         "organization_reporting_relationships",
+        "membership_organization_assignments",
+        "guest_membership_scopes",
         "team_memberships",
         "accounts",
         "contacts",

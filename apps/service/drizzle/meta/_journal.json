@@ -127,6 +127,13 @@
       "when": 1796669748143,
       "tag": "0017_boring_molly_hayes",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1796671626372,
+      "tag": "0018_rainy_snowbird",
+      "breakpoints": true
     }
   ]
 }

@@ -122,7 +122,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     await upgradeDatabasePool.query("INSERT INTO teams (id, tenant_id, name) VALUES ($1, $2, 'Legacy team')", [legacyTeamId, legacyTenantId]);
     await upgradeDatabasePool.query("INSERT INTO business_units (id, tenant_id, name) VALUES ($1, $2, 'Legacy business unit')", [legacyBusinessUnitId, legacyTenantId]);
     await applyMigrations(upgradeDatabasePool, 14, 17);
-    await applyMigrations(upgradeDatabasePool, 17, 18);
+    await applyMigrations(upgradeDatabasePool, 17, 19);
     // Existing organization rows and CRM references remain valid; hierarchy
     // fields are additive and the legacy territory is preserved as retired.
     expect((await upgradeDatabasePool.query("SELECT status FROM territories WHERE id = $1 AND tenant_id = $2", [legacyTerritoryId, legacyAccountTenantId])).rows[0]?.status).toBe("retired");
@@ -154,7 +154,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const result = await cleanDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(result.rows[0].count).toBe(18);
+    expect(result.rows[0].count).toBe(19);
 
     const requiredTables = [
       "tenants",
@@ -180,6 +180,9 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "departments",
       "territories",
       "organization_reporting_relationships",
+      "membership_organization_assignments",
+      "guest_membership_scopes",
+      "team_memberships",
       "contacts",
       "accounts",
       "contact_emails",
@@ -244,7 +247,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const migrations = await upgradeDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(migrations.rows[0].count).toBe(18);
+    expect(migrations.rows[0].count).toBe(19);
   });
 
   it("enforces tenant-safe, acyclic organization hierarchies and effective periods", async () => {
@@ -268,9 +271,25 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const membershipOne = randomUUID();
     const membershipTwo = randomUUID();
     await cleanDatabasePool.query("INSERT INTO actors (id, subject_id) VALUES ($1, $2), ($3, $4)", [actorOne, `org-${actorOne}`, actorTwo, `org-${actorTwo}`]);
-    await cleanDatabasePool.query("INSERT INTO tenant_memberships (id, tenant_id, actor_id, status) VALUES ($1, $2, $3, 'active'), ($4, $2, $5, 'active')", [membershipOne, tenantId, actorOne, membershipTwo, actorTwo]);
+    await cleanDatabasePool.query("INSERT INTO tenant_memberships (id, tenant_id, actor_id, status, effective_from) VALUES ($1, $2, $3, 'active', '2025-01-01Z'), ($4, $2, $5, 'active', '2025-01-01Z')", [membershipOne, tenantId, actorOne, membershipTwo, actorTwo]);
     await cleanDatabasePool.query("INSERT INTO organization_reporting_relationships (tenant_id, manager_membership_id, manager_actor_id, report_membership_id, report_actor_id, effective_from) VALUES ($1, $2, $3, $4, $5, now())", [tenantId, membershipOne, actorOne, membershipTwo, actorTwo]);
     await expect(cleanDatabasePool.query("INSERT INTO organization_reporting_relationships (tenant_id, manager_membership_id, manager_actor_id, report_membership_id, report_actor_id, effective_from) VALUES ($1, $2, $3, $4, $5, now())", [tenantId, membershipTwo, actorTwo, membershipOne, actorOne])).rejects.toMatchObject({ code: "23514" });
+
+    const assignmentTeam = randomUUID();
+    await cleanDatabasePool.query("INSERT INTO teams (id, tenant_id, name) VALUES ($1, $2, 'Assigned team')", [assignmentTeam, tenantId]);
+    await cleanDatabasePool.query("INSERT INTO membership_organization_assignments (tenant_id, membership_id, organization_kind, organization_id, effective_from, effective_until, created_by_actor_id) VALUES ($1, $2, 'team', $3, '2026-01-01Z', '2026-02-01Z', $4)", [tenantId, membershipOne, assignmentTeam, actorOne]);
+    await expect(cleanDatabasePool.query("INSERT INTO membership_organization_assignments (tenant_id, membership_id, organization_kind, organization_id, effective_from, effective_until, created_by_actor_id) VALUES ($1, $2, 'team', $3, '2026-01-15Z', '2026-03-01Z', $4)", [tenantId, membershipOne, assignmentTeam, actorOne])).rejects.toMatchObject({ code: "23P01" });
+    await cleanDatabasePool.query("INSERT INTO membership_organization_assignments (tenant_id, membership_id, organization_kind, organization_id, effective_from, created_by_actor_id) VALUES ($1, $2, 'team', $3, '2026-03-01Z', $4)", [tenantId, membershipOne, assignmentTeam, actorOne]);
+    await expect(cleanDatabasePool.query("INSERT INTO membership_organization_assignments (tenant_id, membership_id, organization_kind, organization_id, effective_from, created_by_actor_id) VALUES ($1, $2, 'team', $3, now(), $4)", [tenantId, membershipOne, randomUUID(), actorOne])).rejects.toMatchObject({ code: "23503" });
+
+    const guestActor = randomUUID();
+    const guestMembership = randomUUID();
+    await cleanDatabasePool.query("INSERT INTO actors (id, subject_id) VALUES ($1, $2)", [guestActor, `guest-${guestActor}`]);
+    await cleanDatabasePool.query("INSERT INTO tenant_memberships (id, tenant_id, actor_id, status, membership_type, effective_from, guest_expires_at) VALUES ($1, $2, $3, 'active', 'guest', '2025-01-01Z', '2027-01-01Z')", [guestMembership, tenantId, guestActor]);
+    await cleanDatabasePool.query("INSERT INTO guest_membership_scopes (tenant_id, membership_id, resource_type, action, effective_from, effective_until, created_by_actor_id) VALUES ($1, $2, 'account', 'read', '2026-01-01Z', '2026-12-31Z', $3)", [tenantId, guestMembership, actorOne]);
+    await cleanDatabasePool.query("INSERT INTO guest_membership_scopes (tenant_id, membership_id, resource_type, action, effective_from, effective_until, created_by_actor_id) VALUES ($1, $2, 'account', 'read', '2026-12-31Z', '2027-01-01Z', $3)", [tenantId, guestMembership, actorOne]);
+    await expect(cleanDatabasePool.query("INSERT INTO guest_membership_scopes (tenant_id, membership_id, resource_type, action, effective_from, created_by_actor_id) VALUES ($1, $2, 'contact', 'read', '2026-01-01Z', $3)", [tenantId, membershipOne, actorOne])).rejects.toMatchObject({ code: "23514" });
+    await expect(cleanDatabasePool.query("INSERT INTO guest_membership_scopes (tenant_id, membership_id, resource_type, action, effective_from, effective_until, created_by_actor_id) VALUES ($1, $2, 'contact', 'read', '2026-12-31Z', '2027-01-02Z', $3)", [tenantId, guestMembership, actorOne])).rejects.toMatchObject({ code: "23514" });
 
     const concurrentOne = randomUUID();
     const concurrentTwo = randomUUID();

@@ -58,6 +58,8 @@ export class DatabaseTenantMembershipResolver
           tenantId: tenantMemberships.tenantId,
           membershipId: tenantMemberships.id,
           membershipVersion: tenantMemberships.version,
+          membershipType: tenantMemberships.membershipType,
+          guestExpiresAt: tenantMemberships.guestExpiresAt,
         })
         .from(tenantMemberships)
         .innerJoin(actors, eq(tenantMemberships.actorId, actors.id))
@@ -73,6 +75,7 @@ export class DatabaseTenantMembershipResolver
             eq(tenantMemberships.status, "active"),
             sql`(${tenantMemberships.effectiveFrom} <= now())`,
             sql`(${tenantMemberships.effectiveUntil} IS NULL OR ${tenantMemberships.effectiveUntil} > now())`,
+            sql`(${tenantMemberships.membershipType} <> 'guest' OR ${tenantMemberships.guestExpiresAt} > now())`,
             eq(tenants.status, "active"),
           ),
         )
@@ -92,6 +95,10 @@ export class DatabaseTenantMembershipResolver
         tenantId: resolved.tenantId,
         membershipId: resolved.membershipId,
         membershipVersion: resolved.membershipVersion,
+        membershipType: resolved.membershipType as "standard" | "guest",
+        ...(resolved.membershipType === "guest" && resolved.guestExpiresAt
+          ? { guestExpiresAt: resolved.guestExpiresAt.toISOString() }
+          : {}),
       };
     } catch {
       throw new MembershipResolutionUnavailableError();
@@ -158,7 +165,9 @@ function isActorContext(value: unknown): value is ActorContext {
     typeof membership.actorId === "string" && UUID_PATTERN.test(membership.actorId) &&
     typeof membership.membershipId === "string" && UUID_PATTERN.test(membership.membershipId) &&
     (membership.membershipVersion === undefined ||
-      (Number.isInteger(membership.membershipVersion) && membership.membershipVersion >= 0));
+      (Number.isInteger(membership.membershipVersion) && membership.membershipVersion >= 0)) &&
+    (membership.membershipType === undefined || membership.membershipType === "standard" || membership.membershipType === "guest") &&
+    (membership.guestExpiresAt === undefined || (typeof membership.guestExpiresAt === "string" && Number.isFinite(Date.parse(membership.guestExpiresAt))));
 }
 
 /**
@@ -219,6 +228,10 @@ export async function resolveActorContext(
     ...(membership.membershipVersion === undefined
       ? {}
       : { membershipVersion: membership.membershipVersion }),
+    ...(membership.membershipType === undefined ? {} : { membershipType: membership.membershipType }),
+    ...(membership.membershipType === "guest" && membership.guestExpiresAt
+      ? { guestExpiresAt: membership.guestExpiresAt }
+      : {}),
     ...(identity.authenticatedAt ? { authenticatedAt: identity.authenticatedAt } : {}),
     ...(identity.assurance ? { assurance: identity.assurance } : {}),
   });

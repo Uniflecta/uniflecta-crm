@@ -174,6 +174,8 @@ export class DatabaseBrowserSessionStore {
     const membershipRows = await transaction.select({
       membershipId: tenantMemberships.id,
       membershipVersion: tenantMemberships.version,
+      membershipType: tenantMemberships.membershipType,
+      guestExpiresAt: tenantMemberships.guestExpiresAt,
     }).from(tenantMemberships)
       .innerJoin(tenants, eq(tenantMemberships.tenantId, tenants.id))
       .where(and(
@@ -183,6 +185,7 @@ export class DatabaseBrowserSessionStore {
         eq(tenants.status, "active"),
         sql`${tenantMemberships.effectiveFrom} <= now()`,
         sql`${tenantMemberships.effectiveUntil} IS NULL OR ${tenantMemberships.effectiveUntil} > now()`,
+        sql`(${tenantMemberships.membershipType} <> 'guest' OR ${tenantMemberships.guestExpiresAt} > now())`,
       )).limit(2);
     if (membershipRows.length !== 1) throw new InvalidBrowserIdentityError();
     const membershipId = membershipRows[0].membershipId;
@@ -214,6 +217,10 @@ export class DatabaseBrowserSessionStore {
       tenantId,
       membershipId,
       membershipVersion: membershipRows[0].membershipVersion,
+      membershipType: membershipRows[0].membershipType as "standard" | "guest",
+      ...(membershipRows[0].membershipType === "guest" && membershipRows[0].guestExpiresAt
+        ? { guestExpiresAt: membershipRows[0].guestExpiresAt.toISOString() }
+        : {}),
       ...(identity.authenticatedAt ? { authenticatedAt: identity.authenticatedAt } : {}),
       ...(identity.assurance ? { assurance: identity.assurance } : {}),
     });
@@ -283,6 +290,8 @@ export class DatabaseBrowserSessionStore {
     const memberships = await this.database.orm.select({
       id: tenantMemberships.id,
       version: tenantMemberships.version,
+      membershipType: tenantMemberships.membershipType,
+      guestExpiresAt: tenantMemberships.guestExpiresAt,
     })
       .from(tenantMemberships).innerJoin(tenants, eq(tenantMemberships.tenantId, tenants.id))
       .where(and(
@@ -290,6 +299,7 @@ export class DatabaseBrowserSessionStore {
         eq(tenantMemberships.tenantId, tenantId), eq(tenantMemberships.status, "active"), eq(tenants.status, "active"),
         sql`${tenantMemberships.effectiveFrom} <= now()`,
         sql`${tenantMemberships.effectiveUntil} IS NULL OR ${tenantMemberships.effectiveUntil} > now()`,
+        sql`(${tenantMemberships.membershipType} <> 'guest' OR ${tenantMemberships.guestExpiresAt} > now())`,
       ))
       .limit(2);
     if (memberships.length !== 1) return null;
@@ -314,6 +324,10 @@ export class DatabaseBrowserSessionStore {
       contractVersion: "m09.v1", issuer: row.issuer, subjectId: row.subject,
       actorId: row.actorId, tenantId, membershipId: memberships[0].id,
       membershipVersion: memberships[0].version,
+      membershipType: memberships[0].membershipType as "standard" | "guest",
+      ...(memberships[0].membershipType === "guest" && memberships[0].guestExpiresAt
+        ? { guestExpiresAt: memberships[0].guestExpiresAt.toISOString() }
+        : {}),
     });
     return {
       identity,

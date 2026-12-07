@@ -75,6 +75,8 @@ export const EffectiveActorContextSchema = Type.Object(
     tenantId: uuid,
     membershipId: uuid,
     membershipVersion: Type.Optional(Type.Integer({ minimum: 0 })),
+    membershipType: Type.Optional(Type.Union([Type.Literal("standard"), Type.Literal("guest")])),
+    guestExpiresAt: Type.Optional(timestamp),
     authenticatedAt: Type.Optional(timestamp),
     assurance: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
   },

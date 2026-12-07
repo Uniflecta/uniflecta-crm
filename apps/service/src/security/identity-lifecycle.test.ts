@@ -49,6 +49,18 @@ function makeHarness() {
 }
 
 describe("M09 identity lifecycle operations", () => {
+  it("requires explicit guest expiry beyond invite validity and passes guest metadata to the store", async () => {
+    const invalid = makeHarness();
+    await expect(invalid.service.invite(context, targetId, 60 * 60_000, { membershipType: "guest" }))
+      .rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    expect(invalid.store.createInvitation).not.toHaveBeenCalled();
+
+    const { service, store } = makeHarness();
+    const guestExpiresAt = new Date("2026-02-01T00:00:00.000Z");
+    await service.invite(context, targetId, 60 * 60_000, { membershipType: "guest", guestExpiresAt });
+    expect(vi.mocked(store.createInvitation).mock.calls[0][0]).toMatchObject({ membershipType: "guest", guestExpiresAt });
+  });
+
   it("creates a time-bounded invitation and returns an opaque single-use secret only once", async () => {
     const { service, store } = makeHarness();
     const receipt = await service.invite(context, targetId, 60 * 60_000);

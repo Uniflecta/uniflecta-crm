@@ -8,6 +8,9 @@ export interface ActorContext {
   readonly membershipId: string;
   /** Authoritative membership revision used by downstream policy checks. */
   readonly membershipVersion?: number;
+  /** Present on database-resolved contexts; guest access must be explicitly scoped. */
+  readonly membershipType?: "standard" | "guest";
+  readonly guestExpiresAt?: string;
   readonly authenticatedAt?: string;
   readonly assurance?: string;
 }

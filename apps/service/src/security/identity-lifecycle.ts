@@ -103,6 +103,8 @@ export interface IdentityLifecycleStore {
     readonly actorId: string;
     readonly secretHash: string;
     readonly expiresAt: Date;
+    readonly membershipType?: "standard" | "guest";
+    readonly guestExpiresAt?: Date | null;
     readonly event: IdentityLifecycleAuditEvent;
   }): Promise<{ readonly invitationId: string }>;
   acceptInvitation(input: {
@@ -186,10 +188,14 @@ export class IdentityLifecycleService {
     }
   }
 
-  async invite(context: OperationContext, actorId: string, ttlMs: number): Promise<InvitationReceipt> {
+  async invite(context: OperationContext, actorId: string, ttlMs: number, options: { readonly membershipType?: "standard" | "guest"; readonly guestExpiresAt?: Date } = {}): Promise<InvitationReceipt> {
     ensureUuid(actorId);
     const tenantId = requireTenant(context);
     const expiresAt = this.expiry(ttlMs);
+    const membershipType = options.membershipType ?? "standard";
+    if ((membershipType !== "standard" && membershipType !== "guest") ||
+      (membershipType === "guest" && (!(options.guestExpiresAt instanceof Date) || !Number.isFinite(options.guestExpiresAt.getTime()) || options.guestExpiresAt <= expiresAt)) ||
+      (membershipType === "standard" && options.guestExpiresAt !== undefined)) throw new IdentityLifecycleError("INVALID_REQUEST");
     await this.authorize(context, "invitation.create", tenantId, actorId);
     const secret = newSecret();
     const event = this.event("m09.invitation.created", actorId);
@@ -199,6 +205,8 @@ export class IdentityLifecycleService {
       actorId,
       secretHash: tokenHash(secret),
       expiresAt,
+      membershipType,
+      guestExpiresAt: options.guestExpiresAt ?? null,
       event,
     }));
     return { invitationId: created.invitationId, secret, expiresAt: expiresAt.toISOString() };
@@ -433,6 +441,8 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
           actorId: input.actorId,
           status: "invited",
           effectiveFrom: new Date(),
+          membershipType: input.membershipType ?? "standard",
+          guestExpiresAt: input.guestExpiresAt ?? null,
         }).returning({ id: tenantMemberships.id });
         membershipId = membership.id;
       } else {
@@ -444,6 +454,8 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
           status: "invited",
           effectiveFrom: new Date(),
           effectiveUntil: null,
+          membershipType: input.membershipType ?? "standard",
+          guestExpiresAt: input.guestExpiresAt ?? null,
           version: sql`${tenantMemberships.version} + 1`,
         }).where(and(
           eq(tenantMemberships.tenantId, input.tenantId),
