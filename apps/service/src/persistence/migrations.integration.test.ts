@@ -600,4 +600,53 @@ describeIfDatabase("PostgreSQL migrations", () => {
       connection.release();
     }
   });
+
+  it("allows concurrent audit appends and uses an explicit deterministic tie-breaker", async () => {
+    const tenantId = randomUUID();
+    const occurredAt = new Date("2026-12-07T00:00:00.000Z");
+    const eventIds = [
+      "00000000-0000-4000-8000-00000000000b",
+      "00000000-0000-4000-8000-00000000000a",
+    ];
+    await cleanDatabasePool.query(
+      "INSERT INTO tenants (id, name) VALUES ($1, 'Concurrent audit tenant')",
+      [tenantId],
+    );
+
+    const isolatedDatabaseUrl = new URL(databaseUrl!);
+    isolatedDatabaseUrl.pathname = `/${databaseName}`;
+    const concurrentPool = new Pool({ connectionString: isolatedDatabaseUrl.toString(), max: 2 });
+    try {
+      const append = (eventId: string) => concurrentPool.query(
+        `INSERT INTO audit_events (
+          event_id, schema_version, event_type, category, operation, scope_kind,
+          tenant_id, subject_type, subject_id, occurred_at, recorded_at, actor_kind,
+          execution_kind, source_kind, outcome_status
+        ) VALUES ($1, 1, 'record.updated', 'record', 'updated', 'tenant', $2, 'contact', $3, $4, $5, 'anonymous', 'system', 'system', 'success')`,
+        [eventId, tenantId, randomUUID(), occurredAt, occurredAt],
+      );
+      const concurrentResults = await Promise.all(eventIds.map(append));
+      expect(concurrentResults.map((result) => result.rowCount)).toEqual([1, 1]);
+
+      // Recorded timestamps can tie; consumers must request an explicit tie-breaker.
+      // This does not claim global causal or commit ordering across transactions.
+      const ordered = await concurrentPool.query(
+        "SELECT event_id FROM audit_events WHERE event_id = ANY($1::uuid[]) ORDER BY recorded_at, event_id",
+        [eventIds],
+      );
+      expect(ordered.rows.map((row: { event_id: string }) => row.event_id)).toEqual([...eventIds].sort());
+
+      const duplicateId = randomUUID();
+      const duplicateResults = await Promise.allSettled([append(duplicateId), append(duplicateId)]);
+      expect(duplicateResults.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+      expect(duplicateResults.filter((result) => result.status === "rejected")).toHaveLength(1);
+      const duplicateCount = await concurrentPool.query(
+        "SELECT count(*)::int AS count FROM audit_events WHERE event_id = $1",
+        [duplicateId],
+      );
+      expect(duplicateCount.rows[0].count).toBe(1);
+    } finally {
+      await concurrentPool.end();
+    }
+  });
 });

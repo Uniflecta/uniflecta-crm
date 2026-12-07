@@ -1,0 +1,1 @@
+CREATE DATABASE uniflecta_migrations;
