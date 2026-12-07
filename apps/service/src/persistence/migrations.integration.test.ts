@@ -115,7 +115,19 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "INSERT INTO opportunity_contacts (tenant_id, opportunity_id, contact_id, role_key) VALUES ($1, $2, $3, 'decision_maker')",
       [legacyTenantId, legacyOpportunityId, legacyContactId],
     );
+    const legacyTerritoryId = randomUUID();
+    const legacyTeamId = randomUUID();
+    const legacyBusinessUnitId = randomUUID();
+    await upgradeDatabasePool.query("UPDATE accounts SET territory_id = $1 WHERE id = $2", [legacyTerritoryId, legacyAccountId]);
+    await upgradeDatabasePool.query("INSERT INTO teams (id, tenant_id, name) VALUES ($1, $2, 'Legacy team')", [legacyTeamId, legacyTenantId]);
+    await upgradeDatabasePool.query("INSERT INTO business_units (id, tenant_id, name) VALUES ($1, $2, 'Legacy business unit')", [legacyBusinessUnitId, legacyTenantId]);
     await applyMigrations(upgradeDatabasePool, 14, 17);
+    await applyMigrations(upgradeDatabasePool, 17, 18);
+    // Existing organization rows and CRM references remain valid; hierarchy
+    // fields are additive and the legacy territory is preserved as retired.
+    expect((await upgradeDatabasePool.query("SELECT status FROM territories WHERE id = $1 AND tenant_id = $2", [legacyTerritoryId, legacyAccountTenantId])).rows[0]?.status).toBe("retired");
+    expect((await upgradeDatabasePool.query("SELECT id FROM teams WHERE id = $1 AND tenant_id = $2", [legacyTeamId, legacyTenantId])).rowCount).toBe(1);
+    expect((await upgradeDatabasePool.query("SELECT id FROM business_units WHERE id = $1 AND tenant_id = $2", [legacyBusinessUnitId, legacyTenantId])).rowCount).toBe(1);
   }, 30_000);
 
   afterAll(async () => {
@@ -142,7 +154,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const result = await cleanDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(result.rows[0].count).toBe(17);
+    expect(result.rows[0].count).toBe(18);
 
     const requiredTables = [
       "tenants",
@@ -165,6 +177,9 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "mfa_recovery_codes",
       "step_up_grants",
       "service_identities",
+      "departments",
+      "territories",
+      "organization_reporting_relationships",
       "contacts",
       "accounts",
       "contact_emails",
@@ -229,7 +244,51 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const migrations = await upgradeDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(migrations.rows[0].count).toBe(17);
+    expect(migrations.rows[0].count).toBe(18);
+  });
+
+  it("enforces tenant-safe, acyclic organization hierarchies and effective periods", async () => {
+    const tenantId = randomUUID();
+    const otherTenantId = randomUUID();
+    await cleanDatabasePool.query("INSERT INTO tenants (id, name) VALUES ($1, 'Org tenant'), ($2, 'Other tenant')", [tenantId, otherTenantId]);
+    const rootId = randomUUID();
+    const childId = randomUUID();
+    await cleanDatabasePool.query("INSERT INTO departments (id, tenant_id, name) VALUES ($1, $2, 'Root')", [rootId, tenantId]);
+    await cleanDatabasePool.query("INSERT INTO departments (id, tenant_id, name, parent_department_id) VALUES ($1, $2, 'Child', $3)", [childId, tenantId, rootId]);
+    await expect(cleanDatabasePool.query("UPDATE departments SET status = 'retired' WHERE id = $1", [rootId])).rejects.toMatchObject({ code: "23514" });
+    await expect(cleanDatabasePool.query("UPDATE departments SET parent_department_id = $1 WHERE id = $2", [childId, rootId])).rejects.toMatchObject({ code: "23514" });
+    await expect(cleanDatabasePool.query("INSERT INTO departments (tenant_id, name, parent_department_id) VALUES ($1, 'Cross tenant child', $2)", [otherTenantId, rootId])).rejects.toMatchObject({ code: "23503" });
+    await expect(cleanDatabasePool.query("INSERT INTO territories (tenant_id, name, effective_from, effective_until) VALUES ($1, 'Bad period', now(), now())", [tenantId])).rejects.toMatchObject({ code: "23514" });
+    const teamRoot = randomUUID();
+    await cleanDatabasePool.query("INSERT INTO teams (id, tenant_id, name) VALUES ($1, $2, 'Team root')", [teamRoot, tenantId]);
+    await expect(cleanDatabasePool.query("UPDATE teams SET parent_team_id = $1 WHERE id = $2", [teamRoot, teamRoot])).rejects.toMatchObject({ code: "23514" });
+
+    const actorOne = randomUUID();
+    const actorTwo = randomUUID();
+    const membershipOne = randomUUID();
+    const membershipTwo = randomUUID();
+    await cleanDatabasePool.query("INSERT INTO actors (id, subject_id) VALUES ($1, $2), ($3, $4)", [actorOne, `org-${actorOne}`, actorTwo, `org-${actorTwo}`]);
+    await cleanDatabasePool.query("INSERT INTO tenant_memberships (id, tenant_id, actor_id, status) VALUES ($1, $2, $3, 'active'), ($4, $2, $5, 'active')", [membershipOne, tenantId, actorOne, membershipTwo, actorTwo]);
+    await cleanDatabasePool.query("INSERT INTO organization_reporting_relationships (tenant_id, manager_membership_id, manager_actor_id, report_membership_id, report_actor_id, effective_from) VALUES ($1, $2, $3, $4, $5, now())", [tenantId, membershipOne, actorOne, membershipTwo, actorTwo]);
+    await expect(cleanDatabasePool.query("INSERT INTO organization_reporting_relationships (tenant_id, manager_membership_id, manager_actor_id, report_membership_id, report_actor_id, effective_from) VALUES ($1, $2, $3, $4, $5, now())", [tenantId, membershipTwo, actorTwo, membershipOne, actorOne])).rejects.toMatchObject({ code: "23514" });
+
+    const concurrentOne = randomUUID();
+    const concurrentTwo = randomUUID();
+    await cleanDatabasePool.query("INSERT INTO departments (id, tenant_id, name) VALUES ($1, $2, 'Concurrent one'), ($3, $2, 'Concurrent two')", [concurrentOne, tenantId, concurrentTwo]);
+    const isolatedUrl = new URL(databaseUrl!);
+    isolatedUrl.pathname = `/${databaseName}`;
+    const concurrentPool = new Pool({ connectionString: isolatedUrl.toString(), max: 2 });
+    let concurrentResults: PromiseSettledResult<unknown>[];
+    try {
+      concurrentResults = await Promise.allSettled([
+        concurrentPool.query("UPDATE departments SET parent_department_id = $1 WHERE id = $2", [concurrentTwo, concurrentOne]),
+        concurrentPool.query("UPDATE departments SET parent_department_id = $1 WHERE id = $2", [concurrentOne, concurrentTwo]),
+      ]);
+    } finally {
+      await concurrentPool.end();
+    }
+    expect(concurrentResults.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(concurrentResults.filter((result) => result.status === "rejected")).toHaveLength(1);
   });
 
   it("resolves only the selected active, effective tenant membership for a verified identity", async () => {

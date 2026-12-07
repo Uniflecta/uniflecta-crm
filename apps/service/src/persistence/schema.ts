@@ -94,7 +94,7 @@ export const localCredentials = pgTable(
   "local_credentials",
   {
     id: uuid("id").defaultRandom().primaryKey(),
-    tenantId: uuid("tenant_id").notNull(),
+    tenantId: uuid("tenant_id").notNull().references(() => tenants.id),
     actorId: uuid("actor_id").notNull(),
     username: text("username").notNull(),
     normalizedUsername: text("normalized_username").notNull(),
@@ -581,6 +581,11 @@ export const teams = pgTable(
       .references(() => tenants.id),
     name: text("name").notNull(),
     status: text("status").notNull().default("active"),
+    parentTeamId: uuid("parent_team_id"),
+    effectiveFrom: timestamp("effective_from", { withTimezone: true }).notNull().defaultNow(),
+    effectiveUntil: timestamp("effective_until", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -588,7 +593,16 @@ export const teams = pgTable(
   (table) => [
     uniqueIndex("teams_tenant_id_id_uq").on(table.tenantId, table.id),
     uniqueIndex("teams_tenant_name_uq").on(table.tenantId, table.name),
+    index("teams_tenant_parent_idx").on(table.tenantId, table.parentTeamId),
+    foreignKey({
+      name: "teams_parent_same_tenant_fk",
+      columns: [table.tenantId, table.parentTeamId],
+      foreignColumns: [table.tenantId, table.id],
+    }),
+    check("teams_not_own_parent_ck", sql`${table.parentTeamId} IS NULL OR ${table.parentTeamId} <> ${table.id}`),
     check("teams_status_ck", sql`${table.status} IN ('active', 'retired')`),
+    check("teams_effective_period_ck", sql`${table.effectiveUntil} IS NULL OR ${table.effectiveUntil} > ${table.effectiveFrom}`),
+    check("teams_version_positive_ck", sql`${table.version} > 0`),
   ],
 );
 
@@ -602,6 +616,10 @@ export const businessUnits = pgTable(
     name: text("name").notNull(),
     parentBusinessUnitId: uuid("parent_business_unit_id"),
     status: text("status").notNull().default("active"),
+    effectiveFrom: timestamp("effective_from", { withTimezone: true }).notNull().defaultNow(),
+    effectiveUntil: timestamp("effective_until", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -619,6 +637,92 @@ export const businessUnits = pgTable(
       sql`${table.parentBusinessUnitId} IS NULL OR ${table.parentBusinessUnitId} <> ${table.id}`,
     ),
     check("business_units_status_ck", sql`${table.status} IN ('active', 'retired')`),
+    check("business_units_effective_period_ck", sql`${table.effectiveUntil} IS NULL OR ${table.effectiveUntil} > ${table.effectiveFrom}`),
+    check("business_units_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/** Stable tenant-owned department identity; retirement never deletes history. */
+export const departments = pgTable(
+  "departments",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull().references(() => tenants.id),
+    name: text("name").notNull(),
+    parentDepartmentId: uuid("parent_department_id"),
+    status: text("status").notNull().default("active"),
+    effectiveFrom: timestamp("effective_from", { withTimezone: true }).notNull().defaultNow(),
+    effectiveUntil: timestamp("effective_until", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("departments_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("departments_tenant_name_uq").on(table.tenantId, table.name),
+    foreignKey({ name: "departments_parent_same_tenant_fk", columns: [table.tenantId, table.parentDepartmentId], foreignColumns: [table.tenantId, table.id] }),
+    check("departments_not_own_parent_ck", sql`${table.parentDepartmentId} IS NULL OR ${table.parentDepartmentId} <> ${table.id}`),
+    check("departments_status_ck", sql`${table.status} IN ('active', 'retired')`),
+    check("departments_effective_period_ck", sql`${table.effectiveUntil} IS NULL OR ${table.effectiveUntil} > ${table.effectiveFrom}`),
+    check("departments_version_positive_ck", sql`${table.version} > 0`),
+    check("departments_name_nonempty_ck", sql`length(trim(${table.name})) > 0`),
+  ],
+);
+
+/** Territory identities include retired placeholders for legacy CRM references. */
+export const territories = pgTable(
+  "territories",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull().references(() => tenants.id),
+    name: text("name").notNull(),
+    parentTerritoryId: uuid("parent_territory_id"),
+    status: text("status").notNull().default("active"),
+    effectiveFrom: timestamp("effective_from", { withTimezone: true }).notNull().defaultNow(),
+    effectiveUntil: timestamp("effective_until", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("territories_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("territories_tenant_name_uq").on(table.tenantId, table.name),
+    foreignKey({ name: "territories_parent_same_tenant_fk", columns: [table.tenantId, table.parentTerritoryId], foreignColumns: [table.tenantId, table.id] }),
+    check("territories_not_own_parent_ck", sql`${table.parentTerritoryId} IS NULL OR ${table.parentTerritoryId} <> ${table.id}`),
+    check("territories_status_ck", sql`${table.status} IN ('active', 'retired')`),
+    check("territories_effective_period_ck", sql`${table.effectiveUntil} IS NULL OR ${table.effectiveUntil} > ${table.effectiveFrom}`),
+    check("territories_version_positive_ck", sql`${table.version} > 0`),
+    check("territories_name_nonempty_ck", sql`length(trim(${table.name})) > 0`),
+  ],
+);
+
+/** Effective-dated manager/report links; both endpoints are tenant memberships. */
+export const organizationReportingRelationships = pgTable(
+  "organization_reporting_relationships",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    managerMembershipId: uuid("manager_membership_id").notNull(),
+    managerActorId: uuid("manager_actor_id").notNull(),
+    reportMembershipId: uuid("report_membership_id").notNull(),
+    reportActorId: uuid("report_actor_id").notNull(),
+    effectiveFrom: timestamp("effective_from", { withTimezone: true }).notNull(),
+    effectiveUntil: timestamp("effective_until", { withTimezone: true }),
+    status: text("status").notNull().default("active"),
+    version: integer("version").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("organization_reporting_relationships_tenant_id_id_uq").on(table.tenantId, table.id),
+    index("organization_reporting_manager_idx").on(table.tenantId, table.managerMembershipId, table.status, table.effectiveFrom),
+    index("organization_reporting_report_idx").on(table.tenantId, table.reportMembershipId, table.status, table.effectiveFrom),
+    foreignKey({ name: "organization_reporting_manager_membership_fk", columns: [table.tenantId, table.managerMembershipId, table.managerActorId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.id, tenantMemberships.actorId] }),
+    foreignKey({ name: "organization_reporting_report_membership_fk", columns: [table.tenantId, table.reportMembershipId, table.reportActorId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.id, tenantMemberships.actorId] }),
+    check("organization_reporting_distinct_actors_ck", sql`${table.managerActorId} <> ${table.reportActorId}`),
+    check("organization_reporting_effective_period_ck", sql`${table.effectiveUntil} IS NULL OR ${table.effectiveUntil} > ${table.effectiveFrom}`),
+    check("organization_reporting_status_ck", sql`${table.status} IN ('active', 'ended')`),
+    check("organization_reporting_version_positive_ck", sql`${table.version} > 0`),
   ],
 );
 
@@ -931,6 +1035,11 @@ export const accounts = pgTable(
       name: "accounts_business_unit_same_tenant_fk",
       columns: [table.tenantId, table.businessUnitId],
       foreignColumns: [businessUnits.tenantId, businessUnits.id],
+    }),
+    foreignKey({
+      name: "accounts_territory_same_tenant_fk",
+      columns: [table.tenantId, table.territoryId],
+      foreignColumns: [territories.tenantId, territories.id],
     }),
     foreignKey({
       name: "accounts_tenant_fk",
