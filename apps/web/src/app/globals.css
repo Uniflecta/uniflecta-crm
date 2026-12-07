@@ -1,12 +1,123 @@
 :root {
   color-scheme: light;
-  --ink: #172a26;
-  --muted: #64746e;
-  --accent: #147d63;
-  --accent-soft: #e6f4ed;
-  --line: #e4e9e5;
-  --surface: #ffffff;
-  --canvas: #f5f7f4;
+
+  /* M17 semantic styling contract, version 1. Palette values are implementation details. */
+  --ui-color-text-primary: #172a26;
+  --ui-color-text-secondary: #64746e;
+  --ui-color-text-subtle: #788780;
+  --ui-color-text-muted: #8a9992;
+  --ui-color-text-tertiary: #91a29a;
+  --ui-color-text-footer: #95a19b;
+  --ui-color-text-status: #24634f;
+  --ui-color-text-warning: #60736a;
+  --ui-color-text-inverse: #ffffff;
+  --ui-color-surface-canvas: #f5f7f4;
+  --ui-color-surface-default: #ffffff;
+  --ui-color-surface-selected: #e6f4ed;
+  --ui-color-surface-disabled: #f0f2ef;
+  --ui-color-accent-default: #147d63;
+  --ui-color-accent-hover: #116b55;
+  --ui-color-accent-pressed: #0e5a48;
+  --ui-color-border-default: #e4e9e5;
+  --ui-color-border-hover: #b7d5c7;
+  --ui-color-border-focus: #147d63;
+  --ui-color-border-invalid: #b42318;
+  --ui-color-border-disabled: #d7ddd8;
+  --ui-color-border-status: #d5e9dd;
+  --ui-color-state-focus: #147d63;
+  --ui-color-state-hover: #b7d5c7;
+  --ui-color-state-pressed: #0e5a48;
+  --ui-color-state-selected: #e6f4ed;
+  --ui-color-state-disabled: #8a9992;
+  --ui-color-state-invalid: #b42318;
+  --ui-color-state-loading: #35a37d;
+  --ui-color-state-warning: #d7a64e;
+  --ui-color-state-status: #35a37d;
+
+  --ui-font-family-sans: "Avenir Next", Avenir, "Segoe UI", sans-serif;
+  --ui-font-size-xs: 9px;
+  --ui-font-size-label: 10px;
+  --ui-font-size-sm: 11px;
+  --ui-font-size-md: 14px;
+  --ui-font-size-lg: 17px;
+  --ui-font-size-xl: 19px;
+  --ui-font-size-2xl: 23px;
+  --ui-font-size-status: 12px;
+  --ui-font-size-display: clamp(42px, 6vw, 68px);
+  --ui-font-size-brand-mark: 21px;
+  --ui-font-size-arrow: 18px;
+  --ui-font-size-workspace-compact: 8px;
+  --ui-font-weight-medium: 600;
+  --ui-font-weight-semibold: 600;
+  --ui-font-weight-bold: 700;
+  --ui-font-weight-extrabold: 800;
+  --ui-line-height-tight: 1.08;
+  --ui-line-height-normal: 1.5;
+  --ui-line-height-copy: 1.65;
+  --ui-line-height-relaxed: 1.7;
+  --ui-letter-spacing-tight: -0.8px;
+  --ui-letter-spacing-display: -3.5px;
+  --ui-letter-spacing-label: 1.5px;
+  --ui-letter-spacing-brand: -0.7px;
+  --ui-letter-spacing-micro: 1px;
+  --ui-letter-spacing-footer: 1.2px;
+  --ui-letter-spacing-title-mobile: -2px;
+
+  --ui-space-1: 4px;
+  --ui-space-2: 8px;
+  --ui-space-3: 12px;
+  --ui-space-4: 16px;
+  --ui-space-4-5: 18px;
+  --ui-space-5: 20px;
+  --ui-space-6: 24px;
+  --ui-space-7: 28px;
+  --ui-space-8: 32px;
+  --ui-space-9: 36px;
+  --ui-space-10: 40px;
+  --ui-space-12: 48px;
+  --ui-space-14: 56px;
+  --ui-space-16: 64px;
+  --ui-space-18: 72px;
+  --ui-space-23: 92px;
+  --ui-size-content-max: 1120px;
+  --ui-size-content-narrow: 720px;
+  --ui-size-copy-max: 510px;
+  --ui-size-card-copy-max: 390px;
+  --ui-size-card-copy-min-height: 48px;
+  --ui-size-card-min-height: 246px;
+  --ui-size-card-min-height-compact: 220px;
+  --ui-size-hero-title-max: 650px;
+  --ui-size-icon-sm: 7px;
+  --ui-size-icon-md: 31px;
+  --ui-size-topbar: 88px;
+  --ui-size-topbar-compact: 72px;
+  --ui-size-workbench-gutter: 64px;
+  --ui-size-workbench-gutter-compact: 36px;
+  --ui-size-card-padding-top: 25px;
+  --ui-size-card-padding-inline: 27px;
+  --ui-size-card-padding-bottom: 22px;
+  --ui-size-card-title-margin-top: 28px;
+  --ui-size-card-title-margin-bottom: 8px;
+  --ui-size-status-gap: 9px;
+  --ui-size-status-padding-block: 9px;
+  --ui-size-status-padding-inline: 13px;
+  --ui-size-brand-gap: 11px;
+  --ui-size-footer-padding-top: 28px;
+  --ui-size-footer-padding-bottom: 24px;
+  --ui-size-status-indicator: 6px;
+
+  --ui-border-width-hairline: 1px;
+  --ui-border-radius-sm: 3px;
+  --ui-border-radius-md: 10px;
+  --ui-border-radius-lg: 16px;
+  --ui-border-radius-pill: 999px;
+  --ui-elevation-card: 0 8px 26px rgb(34 61 48 / 3%);
+  --ui-elevation-overlay: 0 16px 48px rgb(23 42 38 / 16%);
+  --ui-motion-duration-fast: 160ms;
+  --ui-motion-easing-standard: ease;
+  --ui-motion-hover-offset: -2px;
+  --ui-focus-ring-width: 3px;
+  --ui-focus-ring-offset: 3px;
 }
 
 * {
@@ -15,13 +126,13 @@
 
 html {
   min-height: 100%;
-  background: var(--canvas);
+  background: var(--ui-color-surface-canvas);
 }
 
 body {
   margin: 0;
-  color: var(--ink);
-  font-family: "Avenir Next", Avenir, "Segoe UI", sans-serif;
+  color: var(--ui-color-text-primary);
+  font-family: var(--ui-font-family-sans);
 }
 
 a {
@@ -29,8 +140,17 @@ a {
   text-decoration: none;
 }
 
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: var(--ui-focus-ring-width) solid var(--ui-color-state-focus);
+  outline-offset: var(--ui-focus-ring-offset);
+}
+
 .workbench {
-  width: min(1120px, calc(100% - 64px));
+  width: min(var(--ui-size-content-max), calc(100% - var(--ui-size-workbench-gutter)));
   min-height: 100vh;
   margin: 0 auto;
   display: flex;
@@ -38,121 +158,121 @@ a {
 }
 
 .topbar {
-  height: 88px;
+  height: var(--ui-size-topbar);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border-bottom: 1px solid var(--line);
+  border-bottom: var(--ui-border-width-hairline) solid var(--ui-color-border-default);
 }
 
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 11px;
-  font-family: "Avenir Next", Avenir, "Segoe UI", sans-serif;
-  font-size: 19px;
-  font-weight: 800;
-  letter-spacing: -0.7px;
+  gap: var(--ui-size-brand-gap);
+  font-family: var(--ui-font-family-sans);
+  font-size: var(--ui-font-size-xl);
+  font-weight: var(--ui-font-weight-extrabold);
+  letter-spacing: var(--ui-letter-spacing-brand);
 }
 
 .brand-mark {
-  width: 31px;
-  height: 31px;
+  width: var(--ui-size-icon-md);
+  height: var(--ui-size-icon-md);
   display: grid;
   place-items: center;
-  border-radius: 10px 10px 10px 3px;
-  color: white;
-  background: var(--accent);
-  font-size: 21px;
+  border-radius: var(--ui-border-radius-md) var(--ui-border-radius-md) var(--ui-border-radius-md) var(--ui-border-radius-sm);
+  color: var(--ui-color-text-inverse);
+  background: var(--ui-color-accent-default);
+  font-size: var(--ui-font-size-brand-mark);
   line-height: 1;
 }
 
 .workspace-label,
 .eyebrow,
 .page-footer {
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 1.5px;
+  font-size: var(--ui-font-size-label);
+  font-weight: var(--ui-font-weight-bold);
+  letter-spacing: var(--ui-letter-spacing-label);
 }
 
 .workspace-label {
-  color: #788780;
+  color: var(--ui-color-text-subtle);
 }
 
 .hero {
-  max-width: 720px;
-  padding: 92px 0 56px;
+  max-width: var(--ui-size-content-narrow);
+  padding: var(--ui-space-23) 0 var(--ui-space-14);
 }
 
 .eyebrow {
   margin: 0 0 18px;
-  color: var(--accent);
+  color: var(--ui-color-accent-default);
 }
 
 h1,
 h2 {
-  font-family: "Avenir Next", Avenir, "Segoe UI", sans-serif;
+  font-family: var(--ui-font-family-sans);
 }
 
 h1 {
-  max-width: 650px;
+  max-width: var(--ui-size-hero-title-max);
   margin: 0;
-  font-size: clamp(42px, 6vw, 68px);
-  font-weight: 600;
-  letter-spacing: -3.5px;
-  line-height: 1.08;
+  font-size: var(--ui-font-size-display);
+  font-weight: var(--ui-font-weight-medium);
+  letter-spacing: var(--ui-letter-spacing-display);
+  line-height: var(--ui-line-height-tight);
 }
 
 .hero-copy {
-  max-width: 510px;
+  max-width: var(--ui-size-copy-max);
   margin: 21px 0 26px;
-  color: var(--muted);
-  font-size: 17px;
-  line-height: 1.7;
+  color: var(--ui-color-text-secondary);
+  font-size: var(--ui-font-size-lg);
+  line-height: var(--ui-line-height-relaxed);
 }
 
 .build-status {
   width: fit-content;
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 9px 13px;
-  border: 1px solid #d5e9dd;
-  border-radius: 999px;
-  color: #24634f;
-  background: var(--accent-soft);
-  font-size: 12px;
-  font-weight: 600;
+  gap: var(--ui-size-status-gap);
+  padding: var(--ui-size-status-padding-block) var(--ui-size-status-padding-inline);
+  border: var(--ui-border-width-hairline) solid var(--ui-color-border-status);
+  border-radius: var(--ui-border-radius-pill);
+  color: var(--ui-color-text-status);
+  background: var(--ui-color-surface-selected);
+  font-size: var(--ui-font-size-status);
+  font-weight: var(--ui-font-weight-semibold);
 }
 
 .status-dot,
 .state-indicator {
-  width: 7px;
-  height: 7px;
+  width: var(--ui-size-icon-sm);
+  height: var(--ui-size-icon-sm);
   flex: 0 0 auto;
   border-radius: 50%;
-  background: #35a37d;
+  background: var(--ui-color-state-status);
 }
 
 .module-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 18px;
+  gap: var(--ui-space-4-5);
 }
 
 .module-card {
-  min-height: 246px;
-  padding: 25px 27px 22px;
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  background: var(--surface);
-  box-shadow: 0 8px 26px rgb(34 61 48 / 3%);
-  transition: border-color 160ms ease, transform 160ms ease;
+  min-height: var(--ui-size-card-min-height);
+  padding: var(--ui-size-card-padding-top) var(--ui-size-card-padding-inline) var(--ui-size-card-padding-bottom);
+  border: var(--ui-border-width-hairline) solid var(--ui-color-border-default);
+  border-radius: var(--ui-border-radius-lg);
+  background: var(--ui-color-surface-default);
+  box-shadow: var(--ui-elevation-card);
+  transition: border-color var(--ui-motion-duration-fast) var(--ui-motion-easing-standard), transform var(--ui-motion-duration-fast) var(--ui-motion-easing-standard);
 }
 
 .module-card:hover {
-  transform: translateY(-2px);
-  border-color: #b7d5c7;
+  transform: translateY(var(--ui-motion-hover-offset));
+  border-color: var(--ui-color-border-hover);
 }
 
 .card-topline {
@@ -162,79 +282,79 @@ h1 {
 }
 
 .module-number {
-  color: #8a9992;
-  font-size: 11px;
-  font-weight: 700;
+  color: var(--ui-color-text-muted);
+  font-size: var(--ui-font-size-sm);
+  font-weight: var(--ui-font-weight-bold);
   letter-spacing: 1px;
 }
 
 .card-arrow {
-  color: #91a29a;
-  font-size: 18px;
+  color: var(--ui-color-text-tertiary);
+  font-size: var(--ui-font-size-arrow);
 }
 
 .module-card h2 {
-  margin: 28px 0 8px;
-  font-size: 23px;
-  font-weight: 700;
-  letter-spacing: -0.8px;
+  margin: 28px 0 var(--ui-space-2);
+  font-size: var(--ui-font-size-2xl);
+  font-weight: var(--ui-font-weight-bold);
+  letter-spacing: var(--ui-letter-spacing-tight);
 }
 
 .module-description {
-  max-width: 390px;
-  min-height: 48px;
+  max-width: var(--ui-size-card-copy-max);
+  min-height: var(--ui-size-card-copy-min-height);
   margin: 0;
-  color: var(--muted);
-  font-size: 14px;
-  line-height: 1.65;
+  color: var(--ui-color-text-secondary);
+  font-size: var(--ui-font-size-md);
+  line-height: var(--ui-line-height-copy);
 }
 
 .module-state {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--ui-space-2);
   margin-top: 21px;
-  color: #60736a;
-  font-size: 11px;
-  font-weight: 600;
+  color: var(--ui-color-text-warning);
+  font-size: var(--ui-font-size-sm);
+  font-weight: var(--ui-font-weight-semibold);
 }
 
 .state-indicator {
-  width: 6px;
-  height: 6px;
-  background: #d7a64e;
+  width: var(--ui-size-status-indicator);
+  height: var(--ui-size-status-indicator);
+  background: var(--ui-color-state-warning);
 }
 
 .page-footer {
   display: flex;
   justify-content: space-between;
   margin-top: auto;
-  padding: 28px 0 24px;
-  color: #95a19b;
-  font-size: 9px;
+  padding: var(--ui-size-footer-padding-top) 0 var(--ui-size-footer-padding-bottom);
+  color: var(--ui-color-text-footer);
+  font-size: var(--ui-font-size-xs);
   letter-spacing: 1.2px;
 }
 
 @media (max-width: 640px) {
   .workbench {
-    width: min(100% - 36px, 480px);
+    width: min(100% - var(--ui-size-workbench-gutter-compact), 480px);
   }
 
   .topbar {
-    height: 72px;
+    height: var(--ui-size-topbar-compact);
   }
 
   .workspace-label {
-    font-size: 8px;
+    font-size: var(--ui-font-size-workspace-compact);
     letter-spacing: 1px;
   }
 
   .hero {
-    padding: 72px 0 38px;
+    padding: var(--ui-space-18) 0 38px;
   }
 
   h1 {
-    letter-spacing: -2px;
+    letter-spacing: var(--ui-letter-spacing-title-mobile);
   }
 
   .module-grid {
@@ -242,7 +362,7 @@ h1 {
   }
 
   .module-card {
-    min-height: 220px;
+    min-height: var(--ui-size-card-min-height-compact);
   }
 }
 
