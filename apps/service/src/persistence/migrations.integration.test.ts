@@ -114,7 +114,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "INSERT INTO opportunity_contacts (tenant_id, opportunity_id, contact_id, role_key) VALUES ($1, $2, $3, 'decision_maker')",
       [legacyTenantId, legacyOpportunityId, legacyContactId],
     );
-    await applyMigrations(upgradeDatabasePool, 14, 16);
+    await applyMigrations(upgradeDatabasePool, 14, 17);
   }, 30_000);
 
   afterAll(async () => {
@@ -141,7 +141,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const result = await cleanDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(result.rows[0].count).toBe(16);
+    expect(result.rows[0].count).toBe(17);
 
     const requiredTables = [
       "tenants",
@@ -160,6 +160,9 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "security_sessions",
       "browser_sessions",
       "browser_login_transactions",
+      "mfa_factors",
+      "mfa_recovery_codes",
+      "step_up_grants",
       "service_identities",
       "contacts",
       "accounts",
@@ -225,7 +228,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const migrations = await upgradeDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(migrations.rows[0].count).toBe(16);
+    expect(migrations.rows[0].count).toBe(17);
   });
 
   it("enforces M04 exact revision pins, tenant-safe relationship targets, and restrictive deletion", async () => {

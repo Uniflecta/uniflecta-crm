@@ -20,6 +20,7 @@ export const tenants = pgTable("tenants", {
   name: text("name").notNull(),
   status: text("status").notNull().default("active"),
   localAuthenticationEnabled: boolean("local_authentication_enabled").notNull().default(false),
+  localMfaRequired: boolean("local_mfa_required").notNull().default(false),
   authorizationVersion: integer("authorization_version").notNull().default(1),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
@@ -450,6 +451,78 @@ export const browserSessions = pgTable(
     check("browser_sessions_subject_ck", sql`length(trim(${table.subject})) BETWEEN 1 AND 256`),
     check("browser_sessions_version_ck", sql`${table.actorSecurityVersion} > 0`),
     check("browser_sessions_period_ck", sql`${table.idleExpiresAt} <= ${table.expiresAt} AND ${table.expiresAt} > ${table.createdAt}`),
+  ],
+);
+
+/** Local TOTP factor; the secret is authenticated-encrypted by the M09 service. */
+export const mfaFactors = pgTable(
+  "mfa_factors",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    actorId: uuid("actor_id").notNull(),
+    encryptedSecret: text("encrypted_secret").notNull(),
+    status: text("status").notNull().default("pending"),
+    enrollmentExpiresAt: timestamp("enrollment_expires_at", { withTimezone: true }).notNull(),
+    verifiedAt: timestamp("verified_at", { withTimezone: true }),
+    lastAcceptedCounter: integer("last_accepted_counter"),
+    version: integer("version").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("mfa_factors_tenant_actor_uq").on(table.tenantId, table.actorId),
+    foreignKey({ name: "mfa_factors_membership_fk", columns: [table.tenantId, table.actorId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId] }),
+    check("mfa_factors_status_ck", sql`${table.status} IN ('pending', 'active', 'disabled')`),
+    check("mfa_factors_encrypted_secret_ck", sql`length(${table.encryptedSecret}) BETWEEN 32 AND 1024`),
+    check("mfa_factors_version_positive_ck", sql`${table.version} > 0`),
+    check("mfa_factors_verified_consistency_ck", sql`(${table.status} = 'active') = (${table.verifiedAt} IS NOT NULL)`),
+    check("mfa_factors_counter_nonnegative_ck", sql`${table.lastAcceptedCounter} IS NULL OR ${table.lastAcceptedCounter} >= 0`),
+  ],
+);
+
+/** Recovery-code digests only; a code can be consumed once. */
+export const mfaRecoveryCodes = pgTable(
+  "mfa_recovery_codes",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    actorId: uuid("actor_id").notNull(),
+    codeHash: text("code_hash").notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("mfa_recovery_codes_hash_uq").on(table.codeHash),
+    index("mfa_recovery_codes_actor_idx").on(table.tenantId, table.actorId, table.consumedAt),
+    foreignKey({ name: "mfa_recovery_codes_factor_fk", columns: [table.tenantId, table.actorId], foreignColumns: [mfaFactors.tenantId, mfaFactors.actorId] }),
+    check("mfa_recovery_codes_hash_ck", sql`${table.codeHash} ~ '^[0-9a-f]{64}$'`),
+  ],
+);
+
+/** Short-lived, action-scoped elevation bound to one opaque browser session hash. */
+export const stepUpGrants = pgTable(
+  "step_up_grants",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sessionIdHash: text("session_id_hash").notNull(),
+    tenantId: uuid("tenant_id").notNull(),
+    actorId: uuid("actor_id").notNull(),
+    membershipId: uuid("membership_id").notNull(),
+    action: text("action").notNull(),
+    assurance: text("assurance").notNull(),
+    authenticatedAt: timestamp("authenticated_at", { withTimezone: true }).notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("step_up_grants_scope_uq").on(table.sessionIdHash, table.action),
+    index("step_up_grants_expiry_idx").on(table.expiresAt),
+    foreignKey({ name: "step_up_grants_membership_fk", columns: [table.tenantId, table.membershipId, table.actorId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.id, tenantMemberships.actorId] }),
+    check("step_up_grants_session_hash_ck", sql`${table.sessionIdHash} ~ '^[A-Za-z0-9_-]{43}$'`),
+    check("step_up_grants_action_ck", sql`${table.action} ~ '^[a-z][a-z0-9._:-]{0,127}$'`),
+    check("step_up_grants_assurance_ck", sql`length(${table.assurance}) BETWEEN 1 AND 128`),
+    check("step_up_grants_expiry_ck", sql`${table.expiresAt} > ${table.authenticatedAt}`),
   ],
 );
 
