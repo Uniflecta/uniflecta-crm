@@ -1,3 +1,5 @@
+import { isIP } from "node:net";
+
 export interface ServiceConfig {
   readonly environment: "development" | "test" | "production";
   readonly databaseUrl: string;
@@ -7,6 +9,7 @@ export interface ServiceConfig {
   readonly connectionTimeoutMs: number;
   readonly statementTimeoutMs: number;
   readonly lockTimeoutMs: number;
+  readonly trustedProxyRanges: readonly string[];
   readonly allowTestIdentityHeader: boolean;
   readonly localAuthenticationEnabled: boolean;
   readonly localAuthenticationMinimumPasswordLength: number;
@@ -87,6 +90,7 @@ export function parseServiceConfig(
       "PG_LOCK_TIMEOUT_MS must be less than PG_STATEMENT_TIMEOUT_MS.",
     );
   }
+  const trustedProxyRanges = parseTrustedProxyRanges(values.TRUSTED_PROXY_RANGES);
   const host = rawHost || "127.0.0.1";
   const allowTestIdentityHeader = parseBoolean(
     values.ALLOW_TEST_IDENTITY_HEADER,
@@ -144,11 +148,38 @@ export function parseServiceConfig(
     connectionTimeoutMs,
     statementTimeoutMs,
     lockTimeoutMs,
+    trustedProxyRanges,
     allowTestIdentityHeader,
     localAuthenticationEnabled,
     localAuthenticationMinimumPasswordLength,
     oidc,
   };
+}
+
+function parseTrustedProxyRanges(rawValue: string | undefined): readonly string[] {
+  if (!rawValue?.trim()) return [];
+  const ranges = rawValue.split(",").map((range) => range.trim());
+  if (
+    ranges.length > 32 ||
+    ranges.some((range) => range.length === 0 || range.length > 64 || /\s/u.test(range))
+  ) {
+    throw new ConfigurationError("TRUSTED_PROXY_RANGES must be a comma-separated list of valid IPs or CIDRs.");
+  }
+  if (ranges.some((range) => !isValidIpRange(range))) {
+    throw new ConfigurationError("TRUSTED_PROXY_RANGES must contain valid IPs or CIDRs.");
+  }
+  return ranges;
+}
+
+function isValidIpRange(value: string): boolean {
+  const [address, prefix, extra] = value.split("/");
+  if (extra !== undefined) return false;
+  const version = isIP(address);
+  if (version === 0) return false;
+  if (prefix === undefined) return true;
+  if (!/^\d{1,3}$/u.test(prefix)) return false;
+  const bits = Number(prefix);
+  return bits <= (version === 4 ? 32 : 128);
 }
 
 function validateOidcUrl(

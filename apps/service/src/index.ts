@@ -31,6 +31,7 @@ export async function start(): Promise<void> {
       membershipResolver: unconfiguredMembershipResolver,
       authorization: denyAllAuthorization,
       allowTestIdentityHeader: config.allowTestIdentityHeader,
+      trustedProxyRanges: config.trustedProxyRanges,
     },
   });
 

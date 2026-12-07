@@ -16,6 +16,7 @@ describe("parseServiceConfig", () => {
       connectionTimeoutMs: 5_000,
       statementTimeoutMs: 30_000,
       lockTimeoutMs: 5_000,
+      trustedProxyRanges: [],
       allowTestIdentityHeader: false,
       localAuthenticationEnabled: false,
       localAuthenticationMinimumPasswordLength: 15,
@@ -39,6 +40,21 @@ describe("parseServiceConfig", () => {
       statementTimeoutMs: 45_000,
       lockTimeoutMs: 2_500,
     });
+  });
+
+  it("accepts only explicit literal proxy IP/CIDR trust ranges", () => {
+    expect(parseServiceConfig({
+      ...validEnvironment,
+      TRUSTED_PROXY_RANGES: "127.0.0.1,10.20.0.0/16,2001:db8::/32",
+    }).trustedProxyRanges).toEqual(["127.0.0.1", "10.20.0.0/16", "2001:db8::/32"]);
+    expect(() => parseServiceConfig({
+      ...validEnvironment,
+      TRUSTED_PROXY_RANGES: "true",
+    })).toThrow(/valid IPs or CIDRs/);
+    expect(() => parseServiceConfig({
+      ...validEnvironment,
+      TRUSTED_PROXY_RANGES: "10.0.0.0/33",
+    })).toThrow(/valid IPs or CIDRs/);
   });
 
   it("allows the test identity adapter only in the test environment", () => {

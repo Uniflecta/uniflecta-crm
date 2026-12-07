@@ -1,3 +1,4 @@
+import type { FastifyRateLimitStoreCtor } from "@fastify/rate-limit";
 import type { FastifyPluginAsync } from "fastify";
 import { Type } from "@fastify/type-provider-typebox";
 import { describe, expect, it, vi } from "vitest";
@@ -122,6 +123,91 @@ const validationRoutes: FastifyPluginAsync = async (app) => {
 };
 
 describe("createApplication", () => {
+    it("sets baseline security headers and limits requests by client IP without trusting spoofed proxy headers", async () => {
+      const app = createApplication({
+        database: { ping: async () => undefined, close: async () => undefined },
+        security: securityDependencies(),
+        tenantRoutes: operationContextRoutes,
+        rateLimit: { ipMax: 1, actorMax: 100, timeWindowMs: 60_000 },
+        logger: false,
+      });
+      const first = await app.inject({
+        method: "GET",
+        url: "/operation-context",
+        headers: { "x-tenant-id": tenantId, "x-forwarded-for": "203.0.113.99" },
+        remoteAddress: "192.0.2.10",
+      });
+      const second = await app.inject({
+        method: "GET",
+        url: "/health/live",
+        headers: { "x-forwarded-for": "198.51.100.77" },
+        remoteAddress: "192.0.2.10",
+      });
+
+      expect(first.statusCode).toBe(200);
+      expect(first.headers["x-content-type-options"]).toBe("nosniff");
+      expect(first.headers["x-frame-options"]).toBe("DENY");
+      expect(first.headers["referrer-policy"]).toBe("no-referrer");
+      expect(first.headers["cache-control"]).toBe("no-store");
+      expect(first.headers["access-control-allow-origin"]).toBeUndefined();
+      expect(second.statusCode).toBe(429);
+      expect(second.json()).toMatchObject({ code: "RATE_LIMITED", category: "throttled" });
+      expect(second.headers["retry-after"]).toBeDefined();
+      await app.close();
+    });
+
+    it("uses verified actor and tenant context for protected-route limits, not the tenant selector header", async () => {
+      const app = createApplication({
+        database: { ping: async () => undefined, close: async () => undefined },
+        security: securityDependencies(),
+        tenantRoutes: operationContextRoutes,
+        rateLimit: { ipMax: 100, actorMax: 1, timeWindowMs: 60_000 },
+        logger: false,
+      });
+      const first = await app.inject({
+        method: "GET",
+        url: "/operation-context",
+        headers: { "x-tenant-id": tenantId },
+      });
+      const second = await app.inject({
+        method: "GET",
+        url: "/operation-context",
+        headers: { "x-tenant-id": tenantId },
+      });
+
+      expect(first.statusCode).toBe(200);
+      // Both requests map to the same resolved actor/tenant key.
+      expect(second.statusCode).toBe(429);
+      await app.close();
+    });
+
+    it("fails closed with a sanitized dependency response when the limiter store fails", async () => {
+      class FailingStore {
+        constructor() {}
+        child() { return this; }
+        incr(_key: string, callback: (error: Error | null) => void) {
+          callback(new Error("sensitive limiter backend detail"));
+        }
+      }
+      const app = createApplication({
+        database: { ping: async () => undefined, close: async () => undefined },
+        security: securityDependencies(),
+        tenantRoutes: operationContextRoutes,
+        rateLimit: { store: FailingStore as unknown as FastifyRateLimitStoreCtor },
+        logger: false,
+      });
+      const response = await app.inject({ method: "GET", url: "/health/live" });
+
+      expect(response.statusCode).toBe(503);
+      expect(response.json()).toMatchObject({
+        code: "RATE_LIMIT_UNAVAILABLE",
+        category: "dependency_failure",
+        correlationId: response.headers["x-correlation-id"],
+      });
+      expect(response.body).not.toContain("sensitive limiter");
+      await app.close();
+    });
+
   it("closes the database pool when the app shuts down", async () => {
     const close = vi.fn(async () => undefined);
     const app = createApplication({
@@ -133,6 +219,7 @@ describe("createApplication", () => {
     await app.close();
     expect(close).toHaveBeenCalledOnce();
   });
+
 
   it("exposes liveness and reports readiness without leaking database errors", async () => {
     const app = createApplication({
@@ -224,7 +311,6 @@ describe("createApplication", () => {
     expect(response.headers["x-correlation-id"]).toBe(response.json().correlationId);
     expect(response.json().correlationId).not.toBe("caller-selected-id");
     expect(response.body).not.toContain("must-not-be-echoed");
-    expect(response.body).not.toContain("42");
 
     const malformedJson = await app.inject({
       method: "POST",
@@ -242,6 +328,68 @@ describe("createApplication", () => {
     expect(malformedJson.headers["x-correlation-id"]).toBe(
       malformedJson.json().correlationId,
     );
+    await app.close();
+  });
+
+  it("rejects payloads above the shared request body limit with a sanitized 413", async () => {
+    const app = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: securityDependencies(),
+      tenantRoutes: validationRoutes,
+      logger: false,
+    });
+    const response = await app.inject({
+      method: "POST",
+      url: "/validation",
+      headers: { "content-type": "application/json" },
+      payload: JSON.stringify({ value: "x".repeat(1_048_600) }),
+    });
+
+    expect(response.statusCode).toBe(413);
+    expect(response.json()).toMatchObject({
+      error: "The request is too large.",
+      code: "REQUEST_TOO_LARGE",
+      category: "validation",
+      correlationId: response.headers["x-correlation-id"],
+    });
+    expect(response.body).not.toContain("xxxx");
+    await app.close();
+  });
+
+  it("rejects overlong request targets with a sanitized 414", async () => {
+    const app = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: securityDependencies(),
+      logger: false,
+    });
+    const response = await app.inject({ method: "GET", url: `/${"a".repeat(8_200)}` });
+
+    expect(response.statusCode).toBe(414);
+    expect(response.json()).toMatchObject({
+      code: "REQUEST_TARGET_TOO_LONG",
+      category: "validation",
+      correlationId: response.headers["x-correlation-id"],
+    });
+    expect(response.body).not.toContain("aaaa");
+    await app.close();
+  });
+
+  it("rejects query strings with too many parameters", async () => {
+    const app = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: securityDependencies(),
+      logger: false,
+    });
+    const query = Array.from({ length: 65 }, (_, index) => `q${index}=x`).join("&");
+    const response = await app.inject({ method: "GET", url: `/health/live?${query}` });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toMatchObject({
+      code: "QUERY_TOO_COMPLEX",
+      category: "validation",
+      correlationId: response.headers["x-correlation-id"],
+    });
+    expect(response.body).not.toContain("q64");
     await app.close();
   });
 

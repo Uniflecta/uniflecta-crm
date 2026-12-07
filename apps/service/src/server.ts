@@ -3,6 +3,8 @@ import Fastify, {
   type FastifyPluginAsync,
 } from "fastify";
 import { randomUUID } from "node:crypto";
+import rateLimit from "@fastify/rate-limit";
+import type { FastifyRateLimitStoreCtor } from "@fastify/rate-limit";
 import swagger from "@fastify/swagger";
 import {
   Type,
@@ -48,6 +50,8 @@ export interface ServerSecurityDependencies {
     readonly requiredAuditAdapterConfigured: boolean;
   };
   readonly allowTestIdentityHeader?: boolean;
+  /** Exact trusted proxy addresses/CIDRs. Empty means forwarded headers are ignored. */
+  readonly trustedProxyRanges?: readonly string[];
 }
 
 export interface ApplicationOptions {
@@ -58,6 +62,12 @@ export interface ApplicationOptions {
   readonly m02Routes?: FastifyPluginAsync;
   readonly m18Routes?: FastifyPluginAsync;
   readonly logger?: boolean;
+  readonly rateLimit?: {
+    readonly ipMax?: number;
+    readonly actorMax?: number;
+    readonly timeWindowMs?: number;
+    readonly store?: FastifyRateLimitStoreCtor;
+  };
 }
 
 const liveResponse = Type.Object({ status: Type.Literal("ok") });
@@ -65,9 +75,21 @@ const readinessResponse = Type.Object({
   status: Type.Union([Type.Literal("ready"), Type.Literal("not_ready")]),
 });
 export function createApplication(options: ApplicationOptions): FastifyInstance {
+  const rateLimitPolicy = {
+    ipMax: options.rateLimit?.ipMax ?? 120,
+    actorMax: options.rateLimit?.actorMax ?? 60,
+    timeWindowMs: options.rateLimit?.timeWindowMs ?? 60_000,
+  };
   const app = Fastify({
     requestIdHeader: false,
     genReqId: () => randomUUID(),
+    trustProxy: options.security.trustedProxyRanges?.length
+      ? [...options.security.trustedProxyRanges]
+      : false,
+    http: { maxHeaderSize: 16_384 },
+    bodyLimit: 1_048_576,
+    routerOptions: { maxParamLength: 256 },
+    requestTimeout: 30_000,
     logger: options.logger ?? {
       redact: [
         "req.headers.authorization",
@@ -78,8 +100,75 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
     },
   }).setValidatorCompiler(TypeBoxValidatorCompiler);
 
+  void app.register(rateLimit, {
+    global: false,
+    ...(options.rateLimit?.store ? { store: options.rateLimit.store } : {}),
+  });
+
+  type RateLimitCheck = (request: unknown) => Promise<{
+    isAllowed: boolean;
+    isExceeded?: boolean;
+    ttlInSeconds?: number;
+  }>;
+  let ipRateLimit: RateLimitCheck | undefined;
+  let actorRateLimit: RateLimitCheck | undefined;
+  app.addHook("onReady", () => {
+    ipRateLimit = app.createRateLimit({
+      max: rateLimitPolicy.ipMax,
+      timeWindow: rateLimitPolicy.timeWindowMs,
+    }) as unknown as RateLimitCheck;
+    actorRateLimit = app.createRateLimit({
+      max: rateLimitPolicy.actorMax,
+      timeWindow: rateLimitPolicy.timeWindowMs,
+      keyGenerator: (request) => {
+        const actor = request.actorContext;
+        // This limiter runs only after M09 has resolved a verified actor and tenant.
+        return actor ? `actor:${actor.tenantId}:${actor.actorId}` : "actor:unresolved";
+      },
+    }) as unknown as RateLimitCheck;
+  });
+
+  app.addHook("onRequest", async (request, reply) => {
+    if (!ipRateLimit) {
+      return sendRateLimitUnavailable(reply, request.id);
+    }
+    try {
+      const result = await ipRateLimit(request as unknown);
+      if (!result.isAllowed && result.isExceeded) {
+        return sendRateLimited(reply, result.ttlInSeconds ?? 1, request.id);
+      }
+      if ((request.raw.url?.length ?? 0) > 8_192) {
+        return reply.status(414).send({
+          error: "The request target is too long.",
+          code: "REQUEST_TARGET_TOO_LONG",
+          category: "validation",
+          correlationId: request.id,
+        });
+      }
+      const queryStart = request.raw.url?.indexOf("?") ?? -1;
+      if (
+        queryStart >= 0 &&
+        request.raw.url!.slice(queryStart + 1).split("&").length > 64
+      ) {
+        return reply.status(400).send({
+          error: "The request query is too complex.",
+          code: "QUERY_TOO_COMPLEX",
+          category: "validation",
+          correlationId: request.id,
+        });
+      }
+    } catch {
+      return sendRateLimitUnavailable(reply, request.id);
+    }
+  });
+
   app.addHook("onSend", async (request, reply, payload) => {
     reply.header("x-correlation-id", request.id);
+    reply.header("x-content-type-options", "nosniff");
+    reply.header("x-frame-options", "DENY");
+    reply.header("referrer-policy", "no-referrer");
+    reply.header("permissions-policy", "camera=(), microphone=(), geolocation=()");
+    reply.header("cache-control", "no-store");
     return payload;
   });
   app.addHook("onResponse", (request, reply, done) => {
@@ -135,6 +224,33 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
   }
 
   app.setErrorHandler((error, request, reply) => {
+    if (error instanceof RateLimitError) {
+      if (error.statusCode === 429) {
+        reply.header("retry-after", String(Math.max(1, error.retryAfterSeconds)));
+        return reply.status(429).send({
+          error: "Too many requests.",
+          code: "RATE_LIMITED",
+          category: "throttled",
+          correlationId: request.id,
+        });
+      }
+      return reply.status(503).send({
+        error: "Request protection is temporarily unavailable.",
+        code: "RATE_LIMIT_UNAVAILABLE",
+        category: "dependency_failure",
+        correlationId: request.id,
+      });
+    }
+
+    if (isPayloadTooLargeError(error)) {
+      return reply.status(413).send({
+        error: "The request is too large.",
+        code: "REQUEST_TOO_LARGE",
+        category: "validation",
+        correlationId: request.id,
+      });
+    }
+
     if (isRequestValidationError(error)) {
       const fields = publicValidationFields(error);
       return reply.status(400).send({
@@ -238,6 +354,19 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
             request.id,
             request.actorContext,
           );
+
+          if (!actorRateLimit || !request.actorContext) {
+            throw rateLimitDependencyFailure();
+          }
+          try {
+            const result = await actorRateLimit(request as unknown);
+            if (!result.isAllowed && result.isExceeded) {
+              throw rateLimitExceeded(result.ttlInSeconds ?? 1);
+            }
+          } catch (error) {
+            if (isRateLimitError(error)) throw error;
+            throw rateLimitDependencyFailure();
+          }
         });
         await secured.register(routes);
       });
@@ -313,4 +442,52 @@ function isRequestValidationError(error: unknown): boolean {
       String(candidate.validationContext),
     )
   );
+}
+
+function isPayloadTooLargeError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const candidate = error as Record<string, unknown>;
+  return candidate.code === "FST_ERR_CTP_BODY_TOO_LARGE" || candidate.statusCode === 413;
+}
+
+interface SecurityReply {
+  header(name: string, value: string): unknown;
+  status(code: number): { send(body: unknown): unknown };
+}
+
+function sendRateLimited(reply: SecurityReply, retryAfterSeconds: number, correlationId: string) {
+  reply.header("retry-after", String(Math.max(1, retryAfterSeconds)));
+  return reply.status(429).send({
+    error: "Too many requests.",
+    code: "RATE_LIMITED",
+    category: "throttled",
+    correlationId,
+  });
+}
+
+function sendRateLimitUnavailable(reply: SecurityReply, correlationId: string) {
+  return reply.status(503).send({
+    error: "Request protection is temporarily unavailable.",
+    code: "RATE_LIMIT_UNAVAILABLE",
+    category: "dependency_failure",
+    correlationId,
+  });
+}
+
+class RateLimitError extends Error {
+  constructor(readonly statusCode: 429 | 503, readonly retryAfterSeconds = 1) {
+    super("Request rate limit outcome.");
+  }
+}
+
+function rateLimitExceeded(retryAfterSeconds: number): RateLimitError {
+  return new RateLimitError(429, retryAfterSeconds);
+}
+
+function rateLimitDependencyFailure(): RateLimitError {
+  return new RateLimitError(503);
+}
+
+function isRateLimitError(error: unknown): error is RateLimitError {
+  return error instanceof RateLimitError;
 }
