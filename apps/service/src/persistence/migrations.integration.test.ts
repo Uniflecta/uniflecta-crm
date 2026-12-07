@@ -78,16 +78,43 @@ describeIfDatabase("PostgreSQL migrations", () => {
     if (targetDatabase.rows[0].existing_table !== null) {
       throw new Error(`Upgrade database ${targetDatabase.rows[0].database_name} was not empty.`);
     }
-    await applyMigrations(upgradeDatabasePool, 0, 2);
+      await applyMigrations(upgradeDatabasePool, 0, 2);
+    const legacyTenantId = randomUUID();
+    const legacyAccountTenantId = randomUUID();
+    const legacyContactId = randomUUID();
+    const legacyAccountId = randomUUID();
     await upgradeDatabasePool.query(
       "INSERT INTO contacts (id, tenant_id, given_name) VALUES ($1, $2, 'Legacy contact')",
-      [randomUUID(), randomUUID()],
+      [legacyContactId, legacyTenantId],
     );
     await upgradeDatabasePool.query(
       "INSERT INTO accounts (id, tenant_id, legal_name) VALUES ($1, $2, 'Legacy account')",
-      [randomUUID(), randomUUID()],
+      [legacyAccountId, legacyAccountTenantId],
+    );
+    const relatedContactId = randomUUID();
+    await upgradeDatabasePool.query(
+      "INSERT INTO contacts (id, tenant_id, given_name) VALUES ($1, $2, 'Legacy related contact')",
+      [relatedContactId, legacyTenantId],
+    );
+    await upgradeDatabasePool.query(
+      "INSERT INTO contact_relationships (tenant_id, source_contact_id, target_contact_id, relationship_type, valid_from) VALUES ($1, $2, $3, 'referral', current_date)",
+      [legacyTenantId, legacyContactId, relatedContactId],
     );
     await applyMigrations(upgradeDatabasePool, 2, 14);
+    await upgradeDatabasePool.query(
+      "INSERT INTO leads (tenant_id, name, linked_contact_id) VALUES ($1, 'Legacy lead', $2)",
+      [legacyTenantId, legacyContactId],
+    );
+    const legacyOpportunityId = randomUUID();
+    await upgradeDatabasePool.query(
+      "INSERT INTO opportunities (id, tenant_id, name) VALUES ($1, $2, 'Legacy opportunity')",
+      [legacyOpportunityId, legacyTenantId],
+    );
+    await upgradeDatabasePool.query(
+      "INSERT INTO opportunity_contacts (tenant_id, opportunity_id, contact_id, role_key) VALUES ($1, $2, $3, 'decision_maker')",
+      [legacyTenantId, legacyOpportunityId, legacyContactId],
+    );
+    await applyMigrations(upgradeDatabasePool, 14, 15);
   }, 30_000);
 
   afterAll(async () => {
@@ -114,7 +141,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const result = await cleanDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(result.rows[0].count).toBe(14);
+    expect(result.rows[0].count).toBe(15);
 
     const requiredTables = [
       "tenants",
@@ -143,6 +170,13 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "opportunity_contacts",
       "sales_pipelines",
       "sales_pipeline_stages",
+      "object_definitions",
+      "object_definition_revisions",
+      "object_records",
+      "relationship_definitions",
+      "relationship_definition_revisions",
+      "relationship_revision_targets",
+      "object_record_relationships",
     ];
     const tables = await cleanDatabasePool.query(
       "SELECT table_name FROM information_schema.tables WHERE table_schema = $1",
@@ -174,10 +208,94 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "SELECT count(*)::int AS count FROM tenants",
     );
     expect(tenantCount.rows[0].count).toBe(2);
+    const preservedLead = await upgradeDatabasePool.query(
+      "SELECT count(*)::int AS count FROM leads WHERE name = 'Legacy lead' AND linked_contact_id IS NOT NULL",
+    );
+    expect(preservedLead.rows[0].count).toBe(1);
+    const preservedRelationship = await upgradeDatabasePool.query(
+      "SELECT count(*)::int AS count FROM contact_relationships WHERE relationship_type = 'referral'",
+    );
+    expect(preservedRelationship.rows[0].count).toBe(1);
+    const preservedOpportunity = await upgradeDatabasePool.query(
+      "SELECT count(*)::int AS count FROM opportunities o JOIN opportunity_contacts oc ON oc.tenant_id = o.tenant_id AND oc.opportunity_id = o.id WHERE o.name = 'Legacy opportunity' AND oc.role_key = 'decision_maker'",
+    );
+    expect(preservedOpportunity.rows[0].count).toBe(1);
     const migrations = await upgradeDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(migrations.rows[0].count).toBe(14);
+    expect(migrations.rows[0].count).toBe(15);
+  });
+
+  it("enforces M04 exact revision pins, tenant-safe relationship targets, and restrictive deletion", async () => {
+    const tenantId = randomUUID();
+    const otherTenantId = randomUUID();
+    const objectId = randomUUID();
+    const otherObjectId = randomUUID();
+    const definitionRevisionId = randomUUID();
+    const relationshipId = randomUUID();
+    const relationshipRevisionId = randomUUID();
+    const sourceRecordId = randomUUID();
+    const targetRecordId = randomUUID();
+    const schemaId = randomUUID();
+    const otherSchemaId = randomUUID();
+    await cleanDatabasePool.query("INSERT INTO tenants (id, name) VALUES ($1, 'M04 tenant'), ($2, 'Other tenant')", [tenantId, otherTenantId]);
+    await cleanDatabasePool.query(
+      `INSERT INTO object_definitions (id, tenant_id, namespace, object_key) VALUES
+       ($1, $2, 'core', 'person'), ($3, $2, 'core', 'company'), ($4, $5, 'core', 'foreign_object')`,
+      [objectId, tenantId, otherObjectId, randomUUID(), otherTenantId],
+    );
+    await cleanDatabasePool.query(
+      `INSERT INTO object_definition_revisions
+        (id, tenant_id, object_id, revision, display_name, singular_label, plural_label, schema_id, schema_revision)
+       VALUES ($1, $2, $3, 1, 'Person', 'Person', 'People', $4, 1),
+              ($5, $2, $6, 1, 'Company', 'Company', 'Companies', $7, 1)`,
+      [definitionRevisionId, tenantId, objectId, schemaId, randomUUID(), otherObjectId, otherSchemaId],
+    );
+    await cleanDatabasePool.query(
+      `INSERT INTO object_records (id, tenant_id, object_id, object_revision_id, schema_id, schema_revision, payload)
+       VALUES ($1, $2, $3, $4, $5, 1, '{"field-stable-id":"ok"}'::jsonb),
+              ($6, $2, $7, $8, $9, 1, '{}'::jsonb)`,
+      [sourceRecordId, tenantId, objectId, definitionRevisionId, schemaId, targetRecordId, otherObjectId, (await cleanDatabasePool.query("SELECT id FROM object_definition_revisions WHERE tenant_id = $1 AND object_id = $2", [tenantId, otherObjectId])).rows[0].id, otherSchemaId],
+    );
+    await expect(cleanDatabasePool.query(
+      "INSERT INTO object_records (tenant_id, object_id, object_revision_id, schema_id, schema_revision) VALUES ($1, $2, $3, $4, 2)",
+      [tenantId, objectId, definitionRevisionId, schemaId],
+    )).rejects.toMatchObject({ code: "23503" });
+
+    await cleanDatabasePool.query(
+      `INSERT INTO relationship_definitions (id, tenant_id, namespace, relationship_key) VALUES ($1, $2, 'core', 'person_company')`,
+      [relationshipId, tenantId],
+    );
+    await cleanDatabasePool.query(
+      `INSERT INTO relationship_definition_revisions (id, tenant_id, relationship_id, revision, cardinality, label)
+       VALUES ($1, $2, $3, 1, 'many_to_many', 'Person company')`,
+      [relationshipRevisionId, tenantId, relationshipId],
+    );
+    await cleanDatabasePool.query(
+      `INSERT INTO relationship_revision_targets (tenant_id, relationship_id, relationship_revision_id, source_object_id, target_object_id)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [tenantId, relationshipId, relationshipRevisionId, objectId, otherObjectId],
+    );
+    const linkId = randomUUID();
+    await cleanDatabasePool.query(
+      `INSERT INTO object_record_relationships (id, tenant_id, relationship_id, relationship_revision_id, source_object_id, source_record_id, target_object_id, target_record_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [linkId, tenantId, relationshipId, relationshipRevisionId, objectId, sourceRecordId, otherObjectId, targetRecordId],
+    );
+    await expect(cleanDatabasePool.query(
+      `INSERT INTO object_record_relationships (tenant_id, relationship_id, relationship_revision_id, source_object_id, source_record_id, target_object_id, target_record_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [otherTenantId, relationshipId, relationshipRevisionId, objectId, sourceRecordId, otherObjectId, targetRecordId],
+    )).rejects.toMatchObject({ code: "23503" });
+    await expect(cleanDatabasePool.query(
+      `INSERT INTO object_record_relationships (tenant_id, relationship_id, relationship_revision_id, source_object_id, source_record_id, target_object_id, target_record_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [tenantId, relationshipId, relationshipRevisionId, objectId, sourceRecordId, objectId, targetRecordId],
+    )).rejects.toMatchObject({ code: "23503" });
+    await expect(cleanDatabasePool.query("DELETE FROM object_records WHERE tenant_id = $1 AND id = $2", [tenantId, sourceRecordId]))
+      .rejects.toMatchObject({ code: "23503" });
+    const retainedLink = await cleanDatabasePool.query("SELECT id FROM object_record_relationships WHERE tenant_id = $1 AND id = $2", [tenantId, linkId]);
+    expect(retainedLink.rowCount).toBe(1);
   });
 
   it("enforces tenant-scoped local username uniqueness and composite membership references", async () => {

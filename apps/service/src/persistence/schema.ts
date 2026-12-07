@@ -548,6 +548,225 @@ const auditColumns = () => ({
   version: integer("version").notNull().default(1),
 });
 
+/** Stable tenant-owned object identity; revision contents are immutable by contract. */
+export const objectDefinitions = pgTable(
+  "object_definitions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    namespace: text("namespace").notNull(),
+    objectKey: text("object_key").notNull(),
+    status: text("status").notNull().default("draft"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+  },
+  (table) => [
+    uniqueIndex("object_definitions_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("object_definitions_tenant_namespace_key_uq").on(table.tenantId, table.namespace, table.objectKey),
+    foreignKey({ name: "object_definitions_tenant_fk", columns: [table.tenantId], foreignColumns: [tenants.id] }),
+    check("object_definitions_namespace_nonempty_ck", sql`length(trim(${table.namespace})) > 0`),
+    check("object_definitions_key_ck", sql`${table.objectKey} ~ '^[a-z][a-z0-9_]*$'`),
+    check("object_definitions_status_ck", sql`${table.status} IN ('draft', 'published', 'deprecated', 'retired')`),
+    check("object_definitions_retired_consistency_ck", sql`(${table.status} = 'retired') = (${table.retiredAt} IS NOT NULL)`),
+    check("object_definitions_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/** Immutable M04 object revision with an exact opaque M05 schema revision pin. */
+export const objectDefinitionRevisions = pgTable(
+  "object_definition_revisions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    objectId: uuid("object_id").notNull(),
+    revision: integer("revision").notNull(),
+    status: text("status").notNull().default("draft"),
+    displayName: text("display_name").notNull(),
+    singularLabel: text("singular_label").notNull(),
+    pluralLabel: text("plural_label").notNull(),
+    description: text("description"),
+    icon: text("icon"),
+    metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+    schemaId: uuid("schema_id").notNull(),
+    schemaRevision: integer("schema_revision").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    publishedAt: timestamp("published_at", { withTimezone: true }),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    retentionUntil: timestamp("retention_until", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+  },
+  (table) => [
+    uniqueIndex("object_definition_revisions_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("object_definition_revisions_tenant_object_revision_uq").on(table.tenantId, table.objectId, table.revision),
+    uniqueIndex("object_definition_revisions_exact_pin_uq").on(table.tenantId, table.objectId, table.id, table.schemaId, table.schemaRevision),
+    foreignKey({ name: "object_definition_revisions_object_fk", columns: [table.tenantId, table.objectId], foreignColumns: [objectDefinitions.tenantId, objectDefinitions.id] }),
+    check("object_definition_revisions_revision_positive_ck", sql`${table.revision} > 0 AND ${table.schemaRevision} > 0`),
+    check("object_definition_revisions_status_ck", sql`${table.status} IN ('draft', 'published', 'deprecated', 'retired')`),
+    check("object_definition_revisions_labels_nonempty_ck", sql`length(trim(${table.displayName})) > 0 AND length(trim(${table.singularLabel})) > 0 AND length(trim(${table.pluralLabel})) > 0`),
+    check("object_definition_revisions_metadata_object_ck", sql`jsonb_typeof(${table.metadata}) = 'object'`),
+    check("object_definition_revisions_publication_ck", sql`(${table.status} IN ('published', 'deprecated', 'retired')) = (${table.publishedAt} IS NOT NULL)`),
+    check("object_definition_revisions_retired_consistency_ck", sql`(${table.status} = 'retired') = (${table.retiredAt} IS NOT NULL)`),
+    check("object_definition_revisions_retention_period_ck", sql`${table.retentionUntil} IS NULL OR ${table.retentionUntil} >= ${table.createdAt}`),
+    check("object_definition_revisions_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/** Current generic record state; M05 values are opaque, stable-field-ID keyed JSONB. */
+export const objectRecords = pgTable(
+  "object_records",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    objectId: uuid("object_id").notNull(),
+    objectRevisionId: uuid("object_revision_id").notNull(),
+    schemaId: uuid("schema_id").notNull(),
+    schemaRevision: integer("schema_revision").notNull(),
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    archivedAt: timestamp("archived_at", { withTimezone: true }),
+    retentionUntil: timestamp("retention_until", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+  },
+  (table) => [
+    uniqueIndex("object_records_tenant_object_id_uq").on(table.tenantId, table.objectId, table.id),
+    index("object_records_tenant_object_updated_idx").on(table.tenantId, table.objectId, table.updatedAt, table.id),
+    index("object_records_tenant_revision_idx").on(table.tenantId, table.objectId, table.objectRevisionId),
+    foreignKey({ name: "object_records_exact_revision_pin_fk", columns: [table.tenantId, table.objectId, table.objectRevisionId, table.schemaId, table.schemaRevision], foreignColumns: [objectDefinitionRevisions.tenantId, objectDefinitionRevisions.objectId, objectDefinitionRevisions.id, objectDefinitionRevisions.schemaId, objectDefinitionRevisions.schemaRevision] }),
+    check("object_records_schema_revision_positive_ck", sql`${table.schemaRevision} > 0`),
+    check("object_records_payload_object_ck", sql`jsonb_typeof(${table.payload}) = 'object'`),
+    check("object_records_retention_period_ck", sql`${table.retentionUntil} IS NULL OR ${table.retentionUntil} >= ${table.createdAt}`),
+    check("object_records_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/** Stable identity for a declared relationship; no customer data is cascaded on deletion. */
+export const relationshipDefinitions = pgTable(
+  "relationship_definitions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    namespace: text("namespace").notNull(),
+    relationshipKey: text("relationship_key").notNull(),
+    status: text("status").notNull().default("draft"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+  },
+  (table) => [
+    uniqueIndex("relationship_definitions_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("relationship_definitions_tenant_namespace_key_uq").on(table.tenantId, table.namespace, table.relationshipKey),
+    foreignKey({ name: "relationship_definitions_tenant_fk", columns: [table.tenantId], foreignColumns: [tenants.id] }),
+    check("relationship_definitions_namespace_nonempty_ck", sql`length(trim(${table.namespace})) > 0`),
+    check("relationship_definitions_key_ck", sql`${table.relationshipKey} ~ '^[a-z][a-z0-9_]*$'`),
+    check("relationship_definitions_status_ck", sql`${table.status} IN ('draft', 'published', 'deprecated', 'retired')`),
+    check("relationship_definitions_retired_consistency_ck", sql`(${table.status} = 'retired') = (${table.retiredAt} IS NOT NULL)`),
+    check("relationship_definitions_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/** Revisioned relationship policy; endpoint pairs below are its closed target allowlist. */
+export const relationshipDefinitionRevisions = pgTable(
+  "relationship_definition_revisions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    relationshipId: uuid("relationship_id").notNull(),
+    revision: integer("revision").notNull(),
+    status: text("status").notNull().default("draft"),
+    cardinality: text("cardinality").notNull(),
+    optionality: text("optionality").notNull().default("optional"),
+    label: text("label").notNull(),
+    deletePolicy: text("delete_policy").notNull().default("restrict"),
+    hasRelationshipRecord: boolean("has_relationship_record").notNull().default(false),
+    schemaId: uuid("schema_id"),
+    schemaRevision: integer("schema_revision"),
+    metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    publishedAt: timestamp("published_at", { withTimezone: true }),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    retentionUntil: timestamp("retention_until", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+  },
+  (table) => [
+    uniqueIndex("relationship_definition_revisions_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("relationship_definition_revisions_tenant_definition_revision_uq").on(table.tenantId, table.relationshipId, table.revision),
+    uniqueIndex("relationship_definition_revisions_tenant_definition_id_uq").on(table.tenantId, table.relationshipId, table.id),
+    foreignKey({ name: "relationship_definition_revisions_definition_fk", columns: [table.tenantId, table.relationshipId], foreignColumns: [relationshipDefinitions.tenantId, relationshipDefinitions.id] }),
+    check("relationship_definition_revisions_revision_positive_ck", sql`${table.revision} > 0`),
+    check("relationship_definition_revisions_status_ck", sql`${table.status} IN ('draft', 'published', 'deprecated', 'retired')`),
+    check("relationship_definition_revisions_cardinality_ck", sql`${table.cardinality} IN ('one_to_one', 'one_to_many', 'many_to_many')`),
+    check("relationship_definition_revisions_optionality_ck", sql`${table.optionality} IN ('optional', 'required')`),
+    check("relationship_definition_revisions_delete_policy_ck", sql`${table.deletePolicy} IN ('restrict', 'unlink', 'archive')`),
+    check("relationship_definition_revisions_label_nonempty_ck", sql`length(trim(${table.label})) > 0`),
+    check("relationship_definition_revisions_schema_pair_ck", sql`(${table.schemaId} IS NULL) = (${table.schemaRevision} IS NULL) AND (${table.hasRelationshipRecord} = (${table.schemaId} IS NOT NULL)) AND (${table.schemaRevision} IS NULL OR ${table.schemaRevision} > 0)`),
+    check("relationship_definition_revisions_metadata_object_ck", sql`jsonb_typeof(${table.metadata}) = 'object'`),
+    check("relationship_definition_revisions_publication_ck", sql`(${table.status} IN ('published', 'deprecated', 'retired')) = (${table.publishedAt} IS NOT NULL)`),
+    check("relationship_definition_revisions_retired_consistency_ck", sql`(${table.status} = 'retired') = (${table.retiredAt} IS NOT NULL)`),
+    check("relationship_definition_revisions_retention_period_ck", sql`${table.retentionUntil} IS NULL OR ${table.retentionUntil} >= ${table.createdAt}`),
+    check("relationship_definition_revisions_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/** Closed set of permitted source/target object-type pairs for a revision. */
+export const relationshipRevisionTargets = pgTable(
+  "relationship_revision_targets",
+  {
+    tenantId: uuid("tenant_id").notNull(),
+    relationshipId: uuid("relationship_id").notNull(),
+    relationshipRevisionId: uuid("relationship_revision_id").notNull(),
+    sourceObjectId: uuid("source_object_id").notNull(),
+    targetObjectId: uuid("target_object_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("relationship_revision_targets_pair_uq").on(table.tenantId, table.relationshipId, table.relationshipRevisionId, table.sourceObjectId, table.targetObjectId),
+    foreignKey({ name: "relationship_revision_targets_revision_fk", columns: [table.tenantId, table.relationshipId, table.relationshipRevisionId], foreignColumns: [relationshipDefinitionRevisions.tenantId, relationshipDefinitionRevisions.relationshipId, relationshipDefinitionRevisions.id] }),
+    foreignKey({ name: "relationship_revision_targets_source_object_fk", columns: [table.tenantId, table.sourceObjectId], foreignColumns: [objectDefinitions.tenantId, objectDefinitions.id] }),
+    foreignKey({ name: "relationship_revision_targets_target_object_fk", columns: [table.tenantId, table.targetObjectId], foreignColumns: [objectDefinitions.tenantId, objectDefinitions.id] }),
+  ],
+);
+
+/** Authoritative relationship endpoints and optional relationship-record attributes. */
+export const objectRecordRelationships = pgTable(
+  "object_record_relationships",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    relationshipId: uuid("relationship_id").notNull(),
+    relationshipRevisionId: uuid("relationship_revision_id").notNull(),
+    sourceObjectId: uuid("source_object_id").notNull(),
+    sourceRecordId: uuid("source_record_id").notNull(),
+    targetObjectId: uuid("target_object_id").notNull(),
+    targetRecordId: uuid("target_record_id").notNull(),
+    attributes: jsonb("attributes").$type<Record<string, unknown>>().notNull().default({}),
+    effectiveFrom: timestamp("effective_from", { withTimezone: true }).notNull().defaultNow(),
+    effectiveUntil: timestamp("effective_until", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    archivedAt: timestamp("archived_at", { withTimezone: true }),
+    retentionUntil: timestamp("retention_until", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+  },
+  (table) => [
+    uniqueIndex("object_record_relationships_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("object_record_relationships_endpoint_pair_uq").on(table.tenantId, table.relationshipRevisionId, table.sourceObjectId, table.sourceRecordId, table.targetObjectId, table.targetRecordId),
+    index("object_record_relationships_source_idx").on(table.tenantId, table.relationshipRevisionId, table.sourceObjectId, table.sourceRecordId),
+    index("object_record_relationships_target_idx").on(table.tenantId, table.relationshipRevisionId, table.targetObjectId, table.targetRecordId),
+    foreignKey({ name: "object_record_relationships_declared_pair_fk", columns: [table.tenantId, table.relationshipId, table.relationshipRevisionId, table.sourceObjectId, table.targetObjectId], foreignColumns: [relationshipRevisionTargets.tenantId, relationshipRevisionTargets.relationshipId, relationshipRevisionTargets.relationshipRevisionId, relationshipRevisionTargets.sourceObjectId, relationshipRevisionTargets.targetObjectId] }),
+    foreignKey({ name: "object_record_relationships_source_record_fk", columns: [table.tenantId, table.sourceObjectId, table.sourceRecordId], foreignColumns: [objectRecords.tenantId, objectRecords.objectId, objectRecords.id] }),
+    foreignKey({ name: "object_record_relationships_target_record_fk", columns: [table.tenantId, table.targetObjectId, table.targetRecordId], foreignColumns: [objectRecords.tenantId, objectRecords.objectId, objectRecords.id] }),
+    check("object_record_relationships_distinct_endpoints_ck", sql`(${table.sourceObjectId}, ${table.sourceRecordId}) <> (${table.targetObjectId}, ${table.targetRecordId})`),
+    check("object_record_relationships_attributes_object_ck", sql`jsonb_typeof(${table.attributes}) = 'object'`),
+    check("object_record_relationships_effective_period_ck", sql`${table.effectiveUntil} IS NULL OR ${table.effectiveUntil} >= ${table.effectiveFrom}`),
+    check("object_record_relationships_retention_period_ck", sql`${table.retentionUntil} IS NULL OR ${table.retentionUntil} >= ${table.createdAt}`),
+    check("object_record_relationships_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
 export const accounts = pgTable(
   "accounts",
   {
