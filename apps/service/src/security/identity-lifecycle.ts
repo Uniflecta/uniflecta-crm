@@ -612,6 +612,9 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
         membership.actorId,
       );
       if (input.to === "suspended") {
+        // Sessions are not tenant-bound yet. Revoke actor-wide provider-session
+        // references conservatively; narrowing this to one tenant requires an
+        // approved session-to-membership binding and revocation contract.
         await tx.update(securitySessions).set({ status: "revoked", revokedAt: new Date(), version: sql`${securitySessions.version} + 1` })
           .where(and(eq(securitySessions.actorId, membership.actorId), eq(securitySessions.status, "active")));
       }

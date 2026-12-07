@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { Algorithm, verify } from "@node-rs/argon2";
 import {
+  DatabaseLocalCredentialStore,
   DefaultLocalAuthenticationService,
   LocalAuthenticationDisabledError,
   LocalAuthenticationRejectedError,
@@ -59,6 +60,71 @@ function makeHarness(record: LocalCredentialRecord | null = baseRecord) {
 }
 
 describe("local username/password authentication", () => {
+  it("atomically bumps actor security state and revokes sessions after a stored password change", async () => {
+    const updatedTables: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const eligibilityQuery = {
+      from: () => eligibilityQuery,
+      innerJoin: () => eligibilityQuery,
+      where: () => eligibilityQuery,
+      limit: async () => [{ actorId }],
+    };
+    const transaction = {
+      select: vi.fn(() => eligibilityQuery),
+      update: vi.fn((table: unknown) => ({
+        set: (values: Record<string, unknown>) => {
+          updatedTables.push({ table, values });
+          return {
+            where: () => ({ returning: async () => [{ id: "credential-id" }] }),
+          };
+        },
+      })),
+    };
+    const database = {
+      orm: {
+        transaction: (operation: (tx: typeof transaction) => Promise<boolean>) => operation(transaction),
+      },
+    };
+    const store = new DatabaseLocalCredentialStore(database as never);
+    const passwordHash = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA";
+
+    await expect(store.updatePassword(tenantId, actorId, 1, passwordHash)).resolves.toBe(true);
+
+    expect(updatedTables).toHaveLength(3);
+    expect(updatedTables[0].values).toMatchObject({ passwordHash, version: expect.anything() });
+    expect(updatedTables[1].values).toHaveProperty("securityVersion");
+    expect(updatedTables[2].values).toMatchObject({ status: "revoked", revokedAt: expect.any(Date) });
+    expect(updatedTables[2].values).toHaveProperty("version");
+  });
+
+  it("does not invalidate sessions when the credential version check loses a race", async () => {
+    const updatedTables: unknown[] = [];
+    const eligibilityQuery = {
+      from: () => eligibilityQuery,
+      innerJoin: () => eligibilityQuery,
+      where: () => eligibilityQuery,
+      limit: async () => [{ actorId }],
+    };
+    const transaction = {
+      select: vi.fn(() => eligibilityQuery),
+      update: vi.fn((table: unknown) => ({
+        set: () => {
+          updatedTables.push(table);
+          return { where: () => ({ returning: async () => [] }) };
+        },
+      })),
+    };
+    const database = {
+      orm: {
+        transaction: (operation: (tx: typeof transaction) => Promise<boolean>) => operation(transaction),
+      },
+    };
+    const store = new DatabaseLocalCredentialStore(database as never);
+
+    await expect(store.updatePassword(tenantId, actorId, 1, "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA"))
+      .resolves.toBe(false);
+    expect(updatedTables).toHaveLength(1);
+  });
+
   it("normalizes usernames consistently using compatibility normalization and case folding", () => {
     expect(normalizeUsername("  ALICE  ")).toBe("alice");
     expect(normalizeUsername("Ａlice")).toBe("alice");

@@ -1,7 +1,7 @@
 import { Algorithm, hash, verify } from "@node-rs/argon2";
 import { and, eq, sql } from "drizzle-orm";
 import type { ServiceDatabase } from "../persistence/database.js";
-import { actors, localCredentials, tenantMemberships, tenants } from "../persistence/schema.js";
+import { actors, localCredentials, securitySessions, tenantMemberships, tenants } from "../persistence/schema.js";
 import type { VerifiedIdentity } from "./identity-types.js";
 
 const MAX_USERNAME_LENGTH = 128;
@@ -225,7 +225,25 @@ export class DatabaseLocalCredentialStore implements LocalCredentialStore {
             eq(localCredentials.version, expectedVersion),
           ))
           .returning({ id: localCredentials.id });
-        return result.length === 1;
+        if (result.length !== 1) return false;
+
+        // A password change is an actor-wide credential lifecycle event. Keep
+        // version invalidation and provider-session revocation atomic with the
+        // credential update so no successful change leaves stale sessions active.
+        await transaction.update(actors)
+          .set({ securityVersion: sql`${actors.securityVersion} + 1` })
+          .where(eq(actors.id, actorId));
+        await transaction.update(securitySessions)
+          .set({
+            status: "revoked",
+            revokedAt: new Date(),
+            version: sql`${securitySessions.version} + 1`,
+          })
+          .where(and(
+            eq(securitySessions.actorId, actorId),
+            eq(securitySessions.status, "active"),
+          ));
+        return true;
       });
     } catch {
       throw new LocalAuthenticationUnavailableError();
