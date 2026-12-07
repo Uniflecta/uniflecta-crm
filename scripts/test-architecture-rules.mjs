@@ -19,6 +19,14 @@ try {
   const serviceEntry = path.join(serviceRoot, "index.ts");
   const serviceModule = path.join(serviceRoot, "module.ts");
   const webModule = path.join(webRoot, "module.ts");
+  const objectsRoot = path.join(serviceRoot, "src", "modules", "objects");
+  const objectsInternalRoot = path.join(objectsRoot, "internal");
+  const objectConsumerRoot = path.join(serviceRoot, "src", "modules", "consumer");
+  await mkdir(objectsInternalRoot, { recursive: true });
+  await mkdir(objectConsumerRoot, { recursive: true });
+  const objectsPublic = path.join(objectsRoot, "index.ts");
+  const objectsRepository = path.join(objectsInternalRoot, "repository.ts");
+  const objectConsumer = path.join(objectConsumerRoot, "consumer.ts");
 
   await writeFile(webEntry, 'import "../service/module.js";\n');
   await writeFile(serviceEntry, 'import "./module.js";\n');
@@ -42,7 +50,26 @@ try {
   assert.equal(allowed.status, 0, `allowed fixture should pass:\n${allowed.stdout}\n${allowed.stderr}`);
   assert.match(allowed.stdout + allowed.stderr, /no dependency violations found/);
 
-  console.log("Architecture rule fixtures passed (forbidden edge rejected; allowed edge accepted).");
+  await writeFile(objectsPublic, "export const publicContract = true;\n");
+  await writeFile(objectsRepository, "export const privateRepository = true;\n");
+  await writeFile(objectConsumer, 'import "../objects/internal/repository.js";\n');
+  const privateImport = spawnSync(
+    "pnpm",
+    ["exec", "depcruise", "--config", path.join(workspaceRoot, ".dependency-cruiser.cjs"), fixtureRoot],
+    { cwd: workspaceRoot, encoding: "utf8" },
+  );
+  assert.notEqual(privateImport.status, 0, "consumer-to-M04-persistence import should be rejected");
+  assert.match(privateImport.stdout + privateImport.stderr, /m04-persistence-is-private/);
+
+  await writeFile(objectConsumer, 'import "../objects/index.js";\n');
+  const publicImport = spawnSync(
+    "pnpm",
+    ["exec", "depcruise", "--config", path.join(workspaceRoot, ".dependency-cruiser.cjs"), fixtureRoot],
+    { cwd: workspaceRoot, encoding: "utf8" },
+  );
+  assert.equal(publicImport.status, 0, `M04 public contract should be importable:\n${publicImport.stdout}\n${publicImport.stderr}`);
+
+  console.log("Architecture rule fixtures passed (app boundaries and M04 persistence privacy enforced).");
 } finally {
   await rm(temporaryRoot, { recursive: true, force: true });
 }

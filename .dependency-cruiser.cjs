@@ -22,6 +22,13 @@ module.exports = {
       to: { path: "(^|/)apps/web/" },
     },
     {
+      name: "m04-persistence-is-private",
+      comment: "Only M04 implementation files may import its persistence internals.",
+      severity: "error",
+      from: { path: "(^|/)apps/service/src/(?!modules/objects/internal/)" },
+      to: { path: "(^|/)modules/objects/internal/" },
+    },
+    {
       name: "no-shared-package-to-app-imports",
       comment: "Future shared packages must not depend on either application.",
       severity: "error",
