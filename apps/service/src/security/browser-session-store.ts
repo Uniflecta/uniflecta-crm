@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, eq, gt, sql } from "drizzle-orm";
+import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import { Type } from "@fastify/type-provider-typebox";
 import type { ServiceDatabase, ServiceTransaction } from "../persistence/database.js";
 import { actors, browserLoginTransactions, browserSessions, identityProviderLinks, tenantMemberships, tenants } from "../persistence/schema.js";
@@ -8,9 +8,25 @@ import type { ActorContext, VerifiedIdentity } from "./identity-types.js";
 import { AuditAppendService, AuditEventRegistry } from "../modules/audit/append.js";
 import { createOperationContext } from "./operation-context.js";
 
-const ABSOLUTE_LIFETIME_MS = 24 * 60 * 60_000;
+export const BROWSER_SESSION_ABSOLUTE_LIFETIME_SECONDS = 24 * 60 * 60;
+const ABSOLUTE_LIFETIME_MS = BROWSER_SESSION_ABSOLUTE_LIFETIME_SECONDS * 1_000;
 const IDLE_LIFETIME_MS = 30 * 60_000;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
+
+export function isBrowserSessionExpired(input: {
+  readonly now: Date;
+  readonly idleExpiresAt: Date;
+  readonly absoluteExpiresAt: Date;
+  readonly tokenExpiresAt: Date;
+}): boolean {
+  return input.idleExpiresAt <= input.now ||
+    input.absoluteExpiresAt <= input.now ||
+    input.tokenExpiresAt <= input.now;
+}
+
+export function nextBrowserSessionIdleExpiry(now: Date, absoluteExpiresAt: Date): Date {
+  return new Date(Math.min(now.getTime() + IDLE_LIFETIME_MS, absoluteExpiresAt.getTime()));
+}
 
 export const interactiveLoginAuditRegistry = new AuditEventRegistry([{
   eventType: "m09.interactive_login.succeeded",
@@ -19,9 +35,16 @@ export const interactiveLoginAuditRegistry = new AuditEventRegistry([{
   subjectType: "actor",
   sourceKind: "web",
   detailsSchema: Type.Object({ identityProvider: Type.Literal("oidc") }, { additionalProperties: false }),
+}, {
+  eventType: "m09.browser_session.signed_out",
+  category: "identity",
+  operation: "browser_session_signed_out",
+  subjectType: "actor",
+  sourceKind: "web",
+  detailsSchema: Type.Object({}, { additionalProperties: false }),
 }]);
 
-export function createInteractiveLoginAuditAppendService(): AuditAppendService {
+export function createBrowserSessionAuditAppendService(): AuditAppendService {
   return new AuditAppendService(interactiveLoginAuditRegistry);
 }
 
@@ -212,10 +235,16 @@ export class DatabaseBrowserSessionStore {
       expiresAt: browserSessions.expiresAt,
       securityVersion: actors.securityVersion,
     }).from(browserSessions).innerJoin(actors, eq(browserSessions.actorId, actors.id))
+      .innerJoin(identityProviderLinks, and(
+        eq(identityProviderLinks.actorId, browserSessions.actorId),
+        eq(identityProviderLinks.issuer, browserSessions.issuer),
+        eq(identityProviderLinks.subject, browserSessions.subject),
+      ))
       .where(and(
         eq(browserSessions.sessionIdHash, hashBrowserSessionId(sessionId)),
         eq(browserSessions.tenantId, tenantId),
         eq(actors.status, "active"),
+        eq(identityProviderLinks.status, "active"),
         eq(browserSessions.actorSecurityVersion, actors.securityVersion),
         sql`${browserSessions.revokedAt} IS NULL`,
         gt(browserSessions.idleExpiresAt, new Date()),
@@ -223,6 +252,23 @@ export class DatabaseBrowserSessionStore {
       )).limit(1);
     const row = rows[0];
     if (!row) return null;
+
+    const now = new Date();
+    if (isBrowserSessionExpired({
+      now,
+      idleExpiresAt: row.idleExpiresAt,
+      absoluteExpiresAt: row.expiresAt,
+      tokenExpiresAt: row.tokenExpiresAt,
+    })) {
+      if (row.tokenExpiresAt > now) return null;
+      await this.database.orm.update(browserSessions)
+        .set({ revokedAt: now })
+        .where(and(
+          eq(browserSessions.sessionIdHash, row.sessionIdHash),
+          isNull(browserSessions.revokedAt),
+        ));
+      return null;
+    }
 
     const memberships = await this.database.orm.select({ id: tenantMemberships.id })
       .from(tenantMemberships).innerJoin(tenants, eq(tenantMemberships.tenantId, tenants.id))
@@ -235,11 +281,18 @@ export class DatabaseBrowserSessionStore {
       .limit(2);
     if (memberships.length !== 1) return null;
 
-    const now = new Date();
-    const nextIdle = new Date(Math.min(now.getTime() + IDLE_LIFETIME_MS, row.expiresAt.getTime()));
-    await this.database.orm.update(browserSessions)
+    const nextIdle = nextBrowserSessionIdleExpiry(now, row.expiresAt);
+    const touched = await this.database.orm.update(browserSessions)
       .set({ lastSeenAt: now, idleExpiresAt: nextIdle })
-      .where(and(eq(browserSessions.sessionIdHash, row.sessionIdHash), gt(browserSessions.idleExpiresAt, now)));
+      .where(and(
+        eq(browserSessions.sessionIdHash, row.sessionIdHash),
+        isNull(browserSessions.revokedAt),
+        gt(browserSessions.idleExpiresAt, now),
+        gt(browserSessions.expiresAt, now),
+        gt(browserSessions.tokenExpiresAt, now),
+      ))
+      .returning({ sessionIdHash: browserSessions.sessionIdHash });
+    if (touched.length !== 1) return null;
 
     const identity: VerifiedIdentity = Object.freeze({
       contractVersion: "m09.v1", issuer: row.issuer, subjectId: row.subject,
@@ -253,6 +306,43 @@ export class DatabaseBrowserSessionStore {
       accessToken: this.tokenProtector.decrypt(row.encryptedAccessToken),
       actorContext,
     };
+  }
+
+  async revoke(sessionId: string, requestId: string): Promise<void> {
+    if (!SESSION_ID_PATTERN.test(sessionId)) return;
+    await this.database.transaction(createOperationContext(requestId), async (transaction) => {
+      const now = new Date();
+      const [session] = await transaction.update(browserSessions)
+        .set({ revokedAt: now })
+        .where(and(
+          eq(browserSessions.sessionIdHash, hashBrowserSessionId(sessionId)),
+          isNull(browserSessions.revokedAt),
+        ))
+        .returning({
+          actorId: browserSessions.actorId,
+          tenantId: browserSessions.tenantId,
+          membershipId: browserSessions.membershipId,
+          issuer: browserSessions.issuer,
+          subject: browserSessions.subject,
+        });
+      if (!session) return;
+      const actorContext: ActorContext = Object.freeze({
+        contractVersion: "m09.v1",
+        issuer: session.issuer,
+        subjectId: session.subject,
+        actorId: session.actorId,
+        tenantId: session.tenantId,
+        membershipId: session.membershipId,
+      });
+      await this.audit.append(transaction, createOperationContext(requestId, actorContext), {
+        eventType: "m09.browser_session.signed_out",
+        eventId: randomUUID(),
+        occurredAt: now.toISOString(),
+        subjectId: session.actorId,
+        outcomeStatus: "success",
+        details: {},
+      });
+    });
   }
 
 }

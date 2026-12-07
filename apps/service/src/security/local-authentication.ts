@@ -1,7 +1,7 @@
 import { Algorithm, hash, verify } from "@node-rs/argon2";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { ServiceDatabase } from "../persistence/database.js";
-import { actors, localCredentials, securitySessions, tenantMemberships, tenants } from "../persistence/schema.js";
+import { actors, browserSessions, localCredentials, securitySessions, tenantMemberships, tenants } from "../persistence/schema.js";
 import type { VerifiedIdentity } from "./identity-types.js";
 
 const MAX_USERNAME_LENGTH = 128;
@@ -242,6 +242,12 @@ export class DatabaseLocalCredentialStore implements LocalCredentialStore {
           .where(and(
             eq(securitySessions.actorId, actorId),
             eq(securitySessions.status, "active"),
+          ));
+        await transaction.update(browserSessions)
+          .set({ revokedAt: new Date() })
+          .where(and(
+            eq(browserSessions.actorId, actorId),
+            isNull(browserSessions.revokedAt),
           ));
         return true;
       });

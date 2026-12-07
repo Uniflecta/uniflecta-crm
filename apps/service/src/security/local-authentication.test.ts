@@ -89,11 +89,12 @@ describe("local username/password authentication", () => {
 
     await expect(store.updatePassword(tenantId, actorId, 1, passwordHash)).resolves.toBe(true);
 
-    expect(updatedTables).toHaveLength(3);
+    expect(updatedTables).toHaveLength(4);
     expect(updatedTables[0].values).toMatchObject({ passwordHash, version: expect.anything() });
     expect(updatedTables[1].values).toHaveProperty("securityVersion");
     expect(updatedTables[2].values).toMatchObject({ status: "revoked", revokedAt: expect.any(Date) });
     expect(updatedTables[2].values).toHaveProperty("version");
+    expect(updatedTables[3].values).toMatchObject({ revokedAt: expect.any(Date) });
   });
 
   it("does not invalidate sessions when the credential version check loses a race", async () => {

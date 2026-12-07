@@ -1,9 +1,10 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { Algorithm, hash, verify } from "@node-rs/argon2";
-import { and, eq, or, sql } from "drizzle-orm";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
 import type { ServiceDatabase, ServiceTransaction } from "../persistence/database.js";
 import {
   actors,
+  browserSessions,
   localCredentials,
   recoveryChallenges,
   securitySessions,
@@ -649,6 +650,8 @@ export class DatabaseAccountRecoveryStore implements AccountRecoveryStore {
         .where(eq(actors.id, challenge.actorId));
       await tx.update(securitySessions).set({ status: "revoked", revokedAt: new Date(), version: sql`${securitySessions.version} + 1` })
         .where(and(eq(securitySessions.actorId, challenge.actorId), eq(securitySessions.status, "active")));
+      await tx.update(browserSessions).set({ revokedAt: new Date() })
+        .where(and(eq(browserSessions.actorId, challenge.actorId), isNull(browserSessions.revokedAt)));
       await this.audit.append(tx, input.context, input.event);
     });
   }

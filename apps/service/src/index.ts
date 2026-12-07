@@ -5,7 +5,7 @@ import { OidcBrowserFlow } from "./security/oidc-browser-flow.js";
 import { createBrowserAuthRoutes } from "./security/browser-auth-routes.js";
 import {
   AesGcmTokenProtector,
-  createInteractiveLoginAuditAppendService,
+  createBrowserSessionAuditAppendService,
   DatabaseBrowserSessionStore,
   DatabaseOidcLoginTransactionStore,
 } from "./security/browser-session-store.js";
@@ -40,7 +40,7 @@ export async function start(): Promise<void> {
     ? new AesGcmTokenProtector(config.oidc.sessionEncryptionKey)
     : null;
   const browserSessions = tokenProtector
-    ? new DatabaseBrowserSessionStore(database, tokenProtector, createInteractiveLoginAuditAppendService())
+    ? new DatabaseBrowserSessionStore(database, tokenProtector, createBrowserSessionAuditAppendService())
     : null;
   const identityProvider: IdentityProvider = config.browserSignInEnabled && browserSessions
     ? browserSessionIdentityProvider({ sessions: browserSessions })

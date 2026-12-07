@@ -1,9 +1,6 @@
-import { createHash, randomBytes } from "node:crypto";
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
-import { and, eq, sql } from "drizzle-orm";
 import { Type } from "@fastify/type-provider-typebox";
 import type { ServiceDatabase } from "../persistence/database.js";
-import { actors, browserSessions } from "../persistence/schema.js";
 import type { OidcBrowserFlow } from "./oidc-browser-flow.js";
 import {
   BROWSER_SESSION_COOKIE,
@@ -13,12 +10,13 @@ import {
 } from "./oidc-browser-flow.js";
 import {
   AesGcmTokenProtector,
+  BROWSER_SESSION_ABSOLUTE_LIFETIME_SECONDS,
   DatabaseBrowserSessionStore,
   DatabaseOidcLoginTransactionStore,
   opaqueSessionId,
 } from "./browser-session-store.js";
 
-const COOKIE_MAX_AGE_SECONDS = 30 * 60;
+const COOKIE_MAX_AGE_SECONDS = BROWSER_SESSION_ABSOLUTE_LIFETIME_SECONDS;
 const TENANT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
 export interface BrowserAuthRoutesOptions {
@@ -125,19 +123,7 @@ export function createBrowserAuthRoutes(options: BrowserAuthRoutesOptions): Fast
       clearCookie(reply, BROWSER_SESSION_COOKIE);
       if (sessionId) {
         try {
-          await options.database.orm.transaction(async (transaction) => {
-            const rows = await transaction.update(browserSessions)
-              .set({ revokedAt: new Date() })
-              .where(and(
-                eq(browserSessions.sessionIdHash, hashId(sessionId)),
-                sql`${browserSessions.revokedAt} IS NULL`,
-              )).returning({ actorId: browserSessions.actorId });
-            if (rows[0]) {
-              await transaction.update(actors)
-                .set({ securityVersion: sql`${actors.securityVersion} + 1` })
-                .where(eq(actors.id, rows[0].actorId));
-            }
-          });
+          await options.sessions.revoke(sessionId, request.id);
         } catch {
           return unavailable(reply);
         }
@@ -242,6 +228,3 @@ function singleQueryValue(request: FastifyRequest, name: string): string | null 
   return values.length === 1 && values[0].length <= 512 ? values[0] : null;
 }
 
-function hashId(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("base64url");
-}

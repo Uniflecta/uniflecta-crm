@@ -4,6 +4,7 @@ import type { FastifyRequest } from "fastify";
 import type { ServiceDatabase, ServiceTransaction } from "../persistence/database.js";
 import {
   actors,
+  browserSessions,
   identityInvitations,
   identityProviderLinks,
   localCredentials,
@@ -612,11 +613,17 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
         membership.actorId,
       );
       if (input.to === "suspended") {
-        // Sessions are not tenant-bound yet. Revoke actor-wide provider-session
-        // references conservatively; narrowing this to one tenant requires an
-        // approved session-to-membership binding and revocation contract.
+        // Provider-session references are actor-wide, while browser sessions
+        // bind the tenant membership and can be revoked narrowly.
         await tx.update(securitySessions).set({ status: "revoked", revokedAt: new Date(), version: sql`${securitySessions.version} + 1` })
           .where(and(eq(securitySessions.actorId, membership.actorId), eq(securitySessions.status, "active")));
+        await tx.update(browserSessions).set({ revokedAt: new Date() })
+          .where(and(
+            eq(browserSessions.actorId, membership.actorId),
+            eq(browserSessions.tenantId, input.tenantId),
+            eq(browserSessions.membershipId, input.membershipId),
+            isNull(browserSessions.revokedAt),
+          ));
       }
       await this.audit.append(tx, input.context, input.event);
       return membership.actorId;
@@ -650,6 +657,8 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
       if (input.to !== "active") {
         await tx.update(securitySessions).set({ status: "revoked", revokedAt: new Date(), version: sql`${securitySessions.version} + 1` })
           .where(and(eq(securitySessions.actorId, input.actorId), eq(securitySessions.status, "active")));
+        await tx.update(browserSessions).set({ revokedAt: new Date() })
+          .where(and(eq(browserSessions.actorId, input.actorId), isNull(browserSessions.revokedAt)));
       }
       await this.audit.append(tx, input.context, input.event);
     });
