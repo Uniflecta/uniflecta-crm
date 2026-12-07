@@ -25,6 +25,11 @@ export interface ServerSecurityDependencies {
   readonly identityProvider: IdentityProvider;
   readonly membershipResolver: TenantMembershipResolver;
   readonly authorization: AuthorizationPolicy;
+  readonly m01Readiness?: {
+    readonly identityProviderConfigured: boolean;
+    readonly activeMembershipResolverConfigured: boolean;
+    readonly authorizationPolicyConfigured: boolean;
+  };
   /**
    * Explicit composition-root assertion. M02 routes remain absent unless all
    * production M09 adapter classes are actually configured; object presence
@@ -49,6 +54,7 @@ export interface ApplicationOptions {
   readonly database: Pick<ServiceDatabase, "ping" | "close">;
   readonly security: ServerSecurityDependencies;
   readonly tenantRoutes?: FastifyPluginAsync;
+  readonly m01Routes?: FastifyPluginAsync;
   readonly m02Routes?: FastifyPluginAsync;
   readonly m18Routes?: FastifyPluginAsync;
   readonly logger?: boolean;
@@ -98,7 +104,8 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
     transform: ({ schema, url }) => {
       const live = url.endsWith("/health/live");
       const ready = url.endsWith("/health/ready");
-      if (!live && !ready) {
+      const m01 = /^\/api\/v1\/(?:contacts|accounts)(?:\/|$)/u.test(url);
+      if (!live && !ready && !m01) {
         // Do not publish arbitrary internal/plugin routes without explicit
         // public-contract and security review.
         return { schema: { ...schema, hide: true }, url };
@@ -107,8 +114,10 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
       return {
         schema: {
           ...schema,
-          tags: ["health"],
-          operationId: live ? "getHealthLive" : "getHealthReady",
+          ...(!m01 ? {
+            tags: ["health"],
+            operationId: live ? "getHealthLive" : "getHealthReady",
+          } : {}),
         },
         url,
       };
@@ -235,6 +244,16 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
 
     if (options.tenantRoutes) {
       registerTenantRoutes(options.tenantRoutes);
+    }
+
+    const m01Readiness = options.security.m01Readiness;
+    if (
+      options.m01Routes &&
+      m01Readiness?.identityProviderConfigured === true &&
+      m01Readiness.activeMembershipResolverConfigured === true &&
+      m01Readiness.authorizationPolicyConfigured === true
+    ) {
+      registerTenantRoutes(options.m01Routes);
     }
 
     const m02Readiness = options.security.m02Readiness;
