@@ -2,24 +2,24 @@ import Fastify, {
   type FastifyInstance,
   type FastifyPluginAsync,
 } from "fastify";
+import { randomUUID } from "node:crypto";
 import swagger from "@fastify/swagger";
 import {
   Type,
   TypeBoxValidatorCompiler,
 } from "@fastify/type-provider-typebox";
 import type { ServiceDatabase } from "./persistence/database.js";
+import type { AuthorizationPolicy } from "./security/authorization.js";
 import {
-  AuthorizationDeniedError,
-  type AuthorizationPolicy,
-} from "./security/authorization.js";
-import { M09SecurityError } from "./security/contracts.js";
-import {
-  RequestContextError,
   resolveActorContext,
   type IdentityProvider,
   type TenantMembershipResolver,
 } from "./security/tenant-context.js";
 import { createOperationContext } from "./security/operation-context.js";
+import {
+  mapPublicApiError,
+  publicValidationFields,
+} from "./api-errors.js";
 
 export interface ServerSecurityDependencies {
   readonly identityProvider: IdentityProvider;
@@ -52,6 +52,8 @@ const readinessResponse = Type.Object({
 });
 export function createApplication(options: ApplicationOptions): FastifyInstance {
   const app = Fastify({
+    requestIdHeader: false,
+    genReqId: () => randomUUID(),
     logger: options.logger ?? {
       redact: [
         "req.headers.authorization",
@@ -61,6 +63,18 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
       ],
     },
   }).setValidatorCompiler(TypeBoxValidatorCompiler);
+
+  app.addHook("onSend", async (request, reply, payload) => {
+    reply.header("x-correlation-id", request.id);
+    return payload;
+  });
+  app.addHook("onResponse", (request, reply, done) => {
+    request.log.info(
+      { correlationId: request.id, statusCode: reply.statusCode },
+      "Request completed",
+    );
+    done();
+  });
 
   void app.register(swagger, {
     openapi: {
@@ -104,40 +118,36 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
 
   app.setErrorHandler((error, request, reply) => {
     if (isRequestValidationError(error)) {
+      const fields = publicValidationFields(error);
       return reply.status(400).send({
         error: "The request is invalid.",
         code: "VALIDATION_ERROR",
+        category: "validation",
+        ...(fields.length > 0 ? { details: { fields } } : {}),
+        correlationId: request.id,
       });
     }
 
-    if (error instanceof RequestContextError) {
-      return reply.status(error.statusCode).send({
-        error: error.message,
-        code: error.code,
+    const mappedError = mapPublicApiError(error);
+    if (mappedError) {
+      return reply.status(mappedError.statusCode).send({
+        ...mappedError.body,
+        correlationId: request.id,
       });
-    }
-
-    if (error instanceof AuthorizationDeniedError) {
-      return reply.status(403).send({
-        error: "The requested operation is not permitted.",
-        code: error.code,
-      });
-    }
-
-    if (error instanceof M09SecurityError) {
-      return reply.status(error.statusCode).send(error.publicError);
     }
 
     app.log.error(
       {
         errorName: error instanceof Error ? error.name : "UnknownError",
-        requestId: request.id,
+        correlationId: request.id,
       },
       "Unhandled request error",
     );
     return reply.status(500).send({
       error: "The request could not be completed.",
       code: "INTERNAL_ERROR",
+      category: "internal",
+      correlationId: request.id,
     });
   });
 
@@ -229,10 +239,12 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
       registerTenantRoutes(options.m02Routes);
     }
 
-    api.setNotFoundHandler((_request, reply) =>
+    api.setNotFoundHandler((request, reply) =>
       reply.status(404).send({
         error: "The requested resource was not found.",
         code: "NOT_FOUND",
+        category: "not_found",
+        correlationId: request.id,
       }),
     );
 

@@ -8,6 +8,8 @@ import {
   type AuthorizationPolicy,
 } from "./security/authorization.js";
 import { createApplication } from "./server.js";
+import { ConcurrencyError } from "./persistence/concurrency.js";
+import { PublicApiFailure } from "./api-errors.js";
 import type {
   IdentityProvider,
   TenantMembershipResolver,
@@ -61,6 +63,26 @@ const operationContextRoutes: FastifyPluginAsync = async (app) => {
   app.get("/operation-context", async (request) => request.operationContext);
 };
 
+const failureRoutes: FastifyPluginAsync = async (app) => {
+  app.get("/conflict", async () => {
+    throw new ConcurrencyError(
+      "VERSION_CONFLICT",
+      false,
+      "The record changed or is no longer available. Reload and retry.",
+    );
+  });
+  app.get("/internal-failure", async () => {
+    throw new Error("sensitive driver and provider details");
+  });
+  app.get("/throttled", async () => {
+    throw new PublicApiFailure(429, {
+      error: "Too many requests.",
+      code: "RATE_LIMITED",
+      category: "throttled",
+    });
+  });
+};
+
 function createM02ProbeRoutes(policy: AuthorizationPolicy): FastifyPluginAsync {
   return async (app) => {
     app.get("/m02/probe", async (request) => {
@@ -88,6 +110,9 @@ const validationRoutes: FastifyPluginAsync = async (app) => {
           400: Type.Object({
             error: Type.Literal("The request is invalid."),
             code: Type.Literal("VALIDATION_ERROR"),
+            category: Type.Literal("validation"),
+            correlationId: Type.String(),
+            details: Type.Optional(Type.Object({ fields: Type.Array(Type.String()) })),
           }),
         },
       },
@@ -181,17 +206,25 @@ describe("createApplication", () => {
     const response = await app.inject({
       method: "POST",
       url: "/validation",
-      headers: { "content-type": "application/json", "x-tenant-id": tenantId },
+      headers: {
+        "content-type": "application/json",
+        "x-tenant-id": tenantId,
+        "x-request-id": "caller-selected-id",
+      },
       payload: { value: 42, secret: "must-not-be-echoed" },
     });
 
     expect(response.statusCode).toBe(400);
-    expect(response.json()).toEqual({
+    expect(response.json()).toMatchObject({
       error: "The request is invalid.",
       code: "VALIDATION_ERROR",
+      category: "validation",
+      details: { fields: ["/value"] },
     });
+    expect(response.headers["x-correlation-id"]).toBe(response.json().correlationId);
+    expect(response.json().correlationId).not.toBe("caller-selected-id");
     expect(response.body).not.toContain("must-not-be-echoed");
-    expect(response.body).not.toContain("validation");
+    expect(response.body).not.toContain("42");
 
     const malformedJson = await app.inject({
       method: "POST",
@@ -200,10 +233,15 @@ describe("createApplication", () => {
       payload: "{",
     });
     expect(malformedJson.statusCode).toBe(400);
-    expect(malformedJson.json()).toEqual({
+    expect(malformedJson.json()).toMatchObject({
       error: "The request is invalid.",
       code: "VALIDATION_ERROR",
+      category: "validation",
     });
+    expect(malformedJson.json().details).toBeUndefined();
+    expect(malformedJson.headers["x-correlation-id"]).toBe(
+      malformedJson.json().correlationId,
+    );
     await app.close();
   });
 
@@ -223,10 +261,12 @@ describe("createApplication", () => {
     });
 
     expect(response.statusCode).toBe(403);
-    expect(response.json()).toEqual({
+    expect(response.json()).toMatchObject({
       error: "The requested operation is not permitted.",
       code: "FORBIDDEN",
+      category: "authorization",
     });
+    expect(response.headers["x-correlation-id"]).toBe(response.json().correlationId);
     expect(response.body).not.toContain("secret-contact-id");
     await app.close();
   });
@@ -258,7 +298,7 @@ describe("createApplication", () => {
         issuer: "https://idp.example.test",
       },
     });
-    expect(operationContext.requestId).not.toBe("x-tenant-id");
+    expect(operationContext.requestId).toBe(response.headers["x-correlation-id"]);
     await app.close();
   });
 
@@ -294,10 +334,12 @@ describe("createApplication", () => {
       headers: { "x-tenant-id": tenantId },
     });
     expect(response.statusCode).toBe(403);
-    expect(response.json()).toEqual({
+    expect(response.json()).toMatchObject({
       error: "The authenticated identity cannot access this tenant.",
       code: "TENANT_ACCESS_DENIED",
+      category: "authorization",
     });
+    expect(response.headers["x-correlation-id"]).toBe(response.json().correlationId);
     expect(response.body).not.toContain("unknown-record");
     await app.close();
   });
@@ -313,6 +355,53 @@ describe("createApplication", () => {
         logger: false,
       }),
     ).not.toThrow();
+  });
+
+  it("returns correlated sanitized conflict and internal errors", async () => {
+    const app = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: securityDependencies(),
+      tenantRoutes: failureRoutes,
+      logger: false,
+    });
+
+    const requestHeaders = { "x-tenant-id": tenantId };
+    const conflict = await app.inject({ method: "GET", url: "/conflict", headers: requestHeaders });
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.json()).toMatchObject({
+      code: "VERSION_CONFLICT",
+      category: "conflict",
+      correlationId: conflict.headers["x-correlation-id"],
+    });
+
+    const throttled = await app.inject({ method: "GET", url: "/throttled", headers: requestHeaders });
+    expect(throttled.statusCode).toBe(429);
+    expect(throttled.json()).toMatchObject({
+      code: "RATE_LIMITED",
+      category: "throttled",
+      correlationId: throttled.headers["x-correlation-id"],
+    });
+
+    const internal = await app.inject({ method: "GET", url: "/internal-failure", headers: requestHeaders });
+    expect(internal.statusCode).toBe(500);
+    expect(internal.json()).toMatchObject({
+      code: "INTERNAL_ERROR",
+      category: "internal",
+      correlationId: internal.headers["x-correlation-id"],
+    });
+    expect(internal.body).not.toContain("sensitive driver");
+
+    const missing = await app.inject({ method: "GET", url: "/does-not-exist", headers: requestHeaders });
+    expect(missing.statusCode).toBe(404);
+    expect(missing.json()).toMatchObject({
+      code: "NOT_FOUND",
+      category: "not_found",
+      correlationId: missing.headers["x-correlation-id"],
+    });
+    expect(missing.headers["x-correlation-id"]).not.toBe(
+      conflict.headers["x-correlation-id"],
+    );
+    await app.close();
   });
 
   it("keeps M02 routes unavailable unless identity, membership, and policy are explicitly ready", async () => {
