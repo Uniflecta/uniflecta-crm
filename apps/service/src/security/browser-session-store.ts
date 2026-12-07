@@ -1,0 +1,269 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { and, eq, gt, sql } from "drizzle-orm";
+import { Type } from "@fastify/type-provider-typebox";
+import type { ServiceDatabase, ServiceTransaction } from "../persistence/database.js";
+import { actors, browserLoginTransactions, browserSessions, identityProviderLinks, tenantMemberships, tenants } from "../persistence/schema.js";
+import type { OidcLoginTransaction, OidcLoginTransactionStore } from "./oidc-browser-flow.js";
+import type { ActorContext, VerifiedIdentity } from "./identity-types.js";
+import { AuditAppendService, AuditEventRegistry } from "../modules/audit/append.js";
+import { createOperationContext } from "./operation-context.js";
+
+const ABSOLUTE_LIFETIME_MS = 24 * 60 * 60_000;
+const IDLE_LIFETIME_MS = 30 * 60_000;
+const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
+
+export const interactiveLoginAuditRegistry = new AuditEventRegistry([{
+  eventType: "m09.interactive_login.succeeded",
+  category: "identity",
+  operation: "interactive_login_succeeded",
+  subjectType: "actor",
+  sourceKind: "web",
+  detailsSchema: Type.Object({ identityProvider: Type.Literal("oidc") }, { additionalProperties: false }),
+}]);
+
+export function createInteractiveLoginAuditAppendService(): AuditAppendService {
+  return new AuditAppendService(interactiveLoginAuditRegistry);
+}
+
+export function opaqueSessionId(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+export class AesGcmTokenProtector {
+  constructor(private readonly key: Buffer) {
+    if (key.length !== 32) throw new TypeError("Session encryption key must be 256 bits.");
+  }
+
+  encrypt(value: string): string {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.key, iv);
+    const ciphertext = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `v1.${iv.toString("base64url")}.${tag.toString("base64url")}.${ciphertext.toString("base64url")}`;
+  }
+
+  decrypt(value: string): string {
+    const [version, ivText, tagText, ciphertextText, extra] = value.split(".");
+    if (version !== "v1" || !ivText || !tagText || !ciphertextText || extra !== undefined) {
+      throw new Error("Encrypted session token is invalid.");
+    }
+    const decipher = createDecipheriv("aes-256-gcm", this.key, Buffer.from(ivText, "base64url"));
+    decipher.setAuthTag(Buffer.from(tagText, "base64url"));
+    return Buffer.concat([
+      decipher.update(Buffer.from(ciphertextText, "base64url")),
+      decipher.final(),
+    ]).toString("utf8");
+  }
+}
+
+export class DatabaseOidcLoginTransactionStore implements OidcLoginTransactionStore {
+  constructor(private readonly database: Pick<ServiceDatabase, "orm">) {}
+
+  async put(cookieId: string, transaction: OidcLoginTransaction, tenantId: string): Promise<void> {
+    if (!SESSION_ID_PATTERN.test(cookieId)) throw new TypeError("Login transaction cookie is invalid.");
+    const cookieIdHash = hashBrowserSessionId(cookieId);
+    await this.database.orm.insert(browserLoginTransactions).values({
+      cookieIdHash,
+      state: transaction.state,
+      nonce: transaction.nonce,
+      codeVerifier: transaction.codeVerifier,
+      tenantId,
+      returnTo: transaction.returnTo,
+      expiresAt: new Date(transaction.expiresAt),
+    }).onConflictDoUpdate({
+      target: browserLoginTransactions.cookieIdHash,
+      set: {
+        state: transaction.state,
+        nonce: transaction.nonce,
+        codeVerifier: transaction.codeVerifier,
+        tenantId,
+        returnTo: transaction.returnTo,
+        expiresAt: new Date(transaction.expiresAt),
+      },
+    });
+  }
+
+  async consume(cookieId: string): Promise<(OidcLoginTransaction & { tenantId: string }) | null> {
+    if (!SESSION_ID_PATTERN.test(cookieId)) return null;
+    const rows = await this.database.orm.delete(browserLoginTransactions)
+      .where(and(
+        eq(browserLoginTransactions.cookieIdHash, hashBrowserSessionId(cookieId)),
+        gt(browserLoginTransactions.expiresAt, new Date()),
+      ))
+      .returning({
+        state: browserLoginTransactions.state,
+        nonce: browserLoginTransactions.nonce,
+        codeVerifier: browserLoginTransactions.codeVerifier,
+        returnTo: browserLoginTransactions.returnTo,
+        expiresAt: browserLoginTransactions.expiresAt,
+        tenantId: browserLoginTransactions.tenantId,
+      });
+    const row = rows[0];
+    return row ? Object.freeze({ ...row, expiresAt: row.expiresAt.getTime() }) : null;
+  }
+}
+
+export interface BrowserSessionCreated {
+  readonly sessionId: string;
+  readonly actorContext: ActorContext;
+}
+
+export class DatabaseBrowserSessionStore {
+  constructor(
+    private readonly database: Pick<ServiceDatabase, "orm" | "transaction">,
+    private readonly tokenProtector: AesGcmTokenProtector,
+    private readonly audit: AuditAppendService,
+  ) {}
+
+  async create(
+    sessionId: string,
+    tenantId: string,
+    identity: VerifiedIdentity,
+    accessToken: string,
+    tokenExpiresAt: Date,
+    requestId: string,
+    transaction: ServiceTransaction,
+  ): Promise<BrowserSessionCreated> {
+    if (!SESSION_ID_PATTERN.test(sessionId)) throw new TypeError("Browser session identifier is invalid.");
+    const linked = await transaction.select({ actorId: identityProviderLinks.actorId })
+      .from(identityProviderLinks)
+      .innerJoin(actors, eq(identityProviderLinks.actorId, actors.id))
+      .where(and(
+        eq(identityProviderLinks.issuer, identity.issuer),
+        eq(identityProviderLinks.subject, identity.subjectId),
+        eq(identityProviderLinks.status, "active"),
+        eq(actors.status, "active"),
+      )).limit(2);
+    if (linked.length !== 1) throw new InvalidBrowserIdentityError();
+    const actorId = linked[0].actorId;
+    const actorRows = await transaction.select({ securityVersion: actors.securityVersion })
+      .from(actors).where(eq(actors.id, actorId)).limit(1);
+    const actor = actorRows[0];
+    if (!actor) throw new InvalidBrowserIdentityError();
+    const membershipRows = await transaction.select({
+      membershipId: tenantMemberships.id,
+    }).from(tenantMemberships)
+      .innerJoin(tenants, eq(tenantMemberships.tenantId, tenants.id))
+      .where(and(
+        eq(tenantMemberships.actorId, actorId),
+        eq(tenantMemberships.tenantId, tenantId),
+        eq(tenantMemberships.status, "active"),
+        eq(tenants.status, "active"),
+        sql`${tenantMemberships.effectiveFrom} <= now()`,
+        sql`${tenantMemberships.effectiveUntil} IS NULL OR ${tenantMemberships.effectiveUntil} > now()`,
+      )).limit(2);
+    if (membershipRows.length !== 1) throw new InvalidBrowserIdentityError();
+    const membershipId = membershipRows[0].membershipId;
+
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + ABSOLUTE_LIFETIME_MS);
+    const idleExpiresAt = new Date(Math.min(now.getTime() + IDLE_LIFETIME_MS, expiresAt.getTime()));
+    await transaction.insert(browserSessions).values({
+      sessionIdHash: hashBrowserSessionId(sessionId),
+      actorId,
+      tenantId,
+      membershipId,
+      issuer: identity.issuer,
+      subject: identity.subjectId,
+      actorSecurityVersion: actor.securityVersion,
+      encryptedAccessToken: this.tokenProtector.encrypt(accessToken),
+      tokenExpiresAt,
+      createdAt: now,
+      lastSeenAt: now,
+      idleExpiresAt,
+      expiresAt,
+    });
+
+    const actorContext: ActorContext = Object.freeze({
+      contractVersion: "m09.v1",
+      issuer: identity.issuer,
+      subjectId: identity.subjectId,
+      actorId,
+      tenantId,
+      membershipId,
+      ...(identity.authenticatedAt ? { authenticatedAt: identity.authenticatedAt } : {}),
+      ...(identity.assurance ? { assurance: identity.assurance } : {}),
+    });
+    const requestContext = createOperationContext(requestId, actorContext);
+    await this.audit.append(transaction, requestContext, {
+      eventType: "m09.interactive_login.succeeded",
+      eventId: randomUUID(),
+      occurredAt: now.toISOString(),
+      subjectId: actorId,
+      outcomeStatus: "success",
+      details: { identityProvider: "oidc" },
+    });
+    return Object.freeze({ sessionId, actorContext });
+  }
+
+  async authenticate(sessionId: string, tenantId: string): Promise<{ identity: VerifiedIdentity; accessToken: string; actorContext: ActorContext } | null> {
+    if (!SESSION_ID_PATTERN.test(sessionId)) return null;
+    const rows = await this.database.orm.select({
+      sessionIdHash: browserSessions.sessionIdHash,
+      actorId: browserSessions.actorId,
+      tenantId: browserSessions.tenantId,
+      membershipId: browserSessions.membershipId,
+      issuer: browserSessions.issuer,
+      subject: browserSessions.subject,
+      actorSecurityVersion: browserSessions.actorSecurityVersion,
+      encryptedAccessToken: browserSessions.encryptedAccessToken,
+      tokenExpiresAt: browserSessions.tokenExpiresAt,
+      idleExpiresAt: browserSessions.idleExpiresAt,
+      expiresAt: browserSessions.expiresAt,
+      securityVersion: actors.securityVersion,
+    }).from(browserSessions).innerJoin(actors, eq(browserSessions.actorId, actors.id))
+      .where(and(
+        eq(browserSessions.sessionIdHash, hashBrowserSessionId(sessionId)),
+        eq(browserSessions.tenantId, tenantId),
+        eq(actors.status, "active"),
+        eq(browserSessions.actorSecurityVersion, actors.securityVersion),
+        sql`${browserSessions.revokedAt} IS NULL`,
+        gt(browserSessions.idleExpiresAt, new Date()),
+        gt(browserSessions.expiresAt, new Date()),
+      )).limit(1);
+    const row = rows[0];
+    if (!row) return null;
+
+    const memberships = await this.database.orm.select({ id: tenantMemberships.id })
+      .from(tenantMemberships).innerJoin(tenants, eq(tenantMemberships.tenantId, tenants.id))
+      .where(and(
+        eq(tenantMemberships.id, row.membershipId), eq(tenantMemberships.actorId, row.actorId),
+        eq(tenantMemberships.tenantId, tenantId), eq(tenantMemberships.status, "active"), eq(tenants.status, "active"),
+        sql`${tenantMemberships.effectiveFrom} <= now()`,
+        sql`${tenantMemberships.effectiveUntil} IS NULL OR ${tenantMemberships.effectiveUntil} > now()`,
+      ))
+      .limit(2);
+    if (memberships.length !== 1) return null;
+
+    const now = new Date();
+    const nextIdle = new Date(Math.min(now.getTime() + IDLE_LIFETIME_MS, row.expiresAt.getTime()));
+    await this.database.orm.update(browserSessions)
+      .set({ lastSeenAt: now, idleExpiresAt: nextIdle })
+      .where(and(eq(browserSessions.sessionIdHash, row.sessionIdHash), gt(browserSessions.idleExpiresAt, now)));
+
+    const identity: VerifiedIdentity = Object.freeze({
+      contractVersion: "m09.v1", issuer: row.issuer, subjectId: row.subject,
+    });
+    const actorContext: ActorContext = Object.freeze({
+      contractVersion: "m09.v1", issuer: row.issuer, subjectId: row.subject,
+      actorId: row.actorId, tenantId, membershipId: memberships[0].id,
+    });
+    return {
+      identity,
+      accessToken: this.tokenProtector.decrypt(row.encryptedAccessToken),
+      actorContext,
+    };
+  }
+
+}
+
+export class InvalidBrowserIdentityError extends Error {
+  constructor() {
+    super("No unique active local identity is linked to this OIDC subject.");
+    this.name = "InvalidBrowserIdentityError";
+  }
+}
+
+export function hashBrowserSessionId(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("base64url");
+}

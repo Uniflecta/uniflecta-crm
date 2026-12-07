@@ -20,6 +20,7 @@ describe("parseServiceConfig", () => {
       allowTestIdentityHeader: false,
       localAuthenticationEnabled: false,
       localAuthenticationMinimumPasswordLength: 15,
+      browserSignInEnabled: false,
       oidc: null,
     });
 
@@ -83,6 +84,10 @@ describe("parseServiceConfig", () => {
       ...validEnvironment,
       LOCAL_AUTHENTICATION_ENABLED: "true",
     }).localAuthenticationEnabled).toBe(true);
+    expect(parseServiceConfig({
+      ...validEnvironment,
+      BROWSER_SIGN_IN_ENABLED: "true",
+    }).browserSignInEnabled).toBe(true);
   });
 
   it("bounds the configurable local password minimum length", () => {
@@ -134,26 +139,38 @@ describe("parseServiceConfig", () => {
     );
   });
 
-  it("parses a complete pinned OIDC issuer, audience, and JWKS endpoint", () => {
-    expect(parseServiceConfig({
+  it("parses complete OIDC BFF config and a 256-bit injected session key", () => {
+    const parsed = parseServiceConfig({
       ...validEnvironment,
       OIDC_ISSUER: "https://identity.example.test/",
       OIDC_AUDIENCE: "uniflecta-service",
       OIDC_JWKS_URI: "https://identity.example.test/keys",
-    }).oidc).toEqual({
+      OIDC_CLIENT_ID: "crm-web",
+      OIDC_CLIENT_SECRET: "client-secret-placeholder",
+      OIDC_REDIRECT_URI: "https://crm.example.test/auth/oidc/callback",
+      OIDC_PUBLIC_ORIGIN: "https://crm.example.test",
+      OIDC_SESSION_ENCRYPTION_KEY: Buffer.alloc(32, 1).toString("base64url"),
+    });
+    expect(parsed.oidc).toMatchObject({
       issuer: "https://identity.example.test/",
       audience: "uniflecta-service",
       jwksUri: "https://identity.example.test/keys",
+      clientId: "crm-web",
+      clientSecret: "client-secret-placeholder",
+      redirectUri: "https://crm.example.test/auth/oidc/callback",
+      publicOrigin: "https://crm.example.test",
     });
+    expect(parsed.oidc?.sessionEncryptionKey).toEqual(Buffer.alloc(32, 1));
   });
 
   it.each([
     [{ OIDC_ISSUER: "https://identity.example.test" }, /configured together/],
-    [{ OIDC_ISSUER: "https://identity.example.test?tenant=unsafe", OIDC_AUDIENCE: "service", OIDC_JWKS_URI: "https://identity.example.test/keys" }, /query string/],
-    [{ OIDC_ISSUER: "http://identity.example.test", OIDC_AUDIENCE: "service", OIDC_JWKS_URI: "https://identity.example.test/keys" }, /OIDC_ISSUER must use HTTPS/],
-    [{ OIDC_ISSUER: "https://user:pass@identity.example.test", OIDC_AUDIENCE: "service", OIDC_JWKS_URI: "https://identity.example.test/keys" }, /credentials or a fragment/],
+    [{ OIDC_ISSUER: "https://identity.example.test?tenant=unsafe", OIDC_AUDIENCE: "service", OIDC_JWKS_URI: "https://identity.example.test/keys", OIDC_CLIENT_ID: "client", OIDC_CLIENT_SECRET: "secret", OIDC_REDIRECT_URI: "https://crm.example.test/callback", OIDC_PUBLIC_ORIGIN: "https://crm.example.test", OIDC_SESSION_ENCRYPTION_KEY: Buffer.alloc(32).toString("base64url") }, /query string/],
+    [{ OIDC_ISSUER: "http://identity.example.test", OIDC_AUDIENCE: "service", OIDC_JWKS_URI: "https://identity.example.test/keys", OIDC_CLIENT_ID: "client", OIDC_CLIENT_SECRET: "secret", OIDC_REDIRECT_URI: "https://crm.example.test/callback", OIDC_PUBLIC_ORIGIN: "https://crm.example.test", OIDC_SESSION_ENCRYPTION_KEY: Buffer.alloc(32).toString("base64url") }, /OIDC_ISSUER must use HTTPS/],
+    [{ OIDC_ISSUER: "https://user:pass@identity.example.test", OIDC_AUDIENCE: "service", OIDC_JWKS_URI: "https://identity.example.test/keys", OIDC_CLIENT_ID: "client", OIDC_CLIENT_SECRET: "secret", OIDC_REDIRECT_URI: "https://crm.example.test/callback", OIDC_PUBLIC_ORIGIN: "https://crm.example.test", OIDC_SESSION_ENCRYPTION_KEY: Buffer.alloc(32).toString("base64url") }, /credentials or a fragment/],
     [{ NODE_ENV: "production", HOST: "0.0.0.0", PORT: "3001", OIDC_ISSUER: "https://identity.example.test", OIDC_AUDIENCE: "service" }, /configured together/],
     [{ NODE_ENV: "production", HOST: "0.0.0.0", PORT: "3001" }, /must be configured in production/],
+    [{ ...validEnvironment, BROWSER_SIGN_IN_ENABLED: "true", NODE_ENV: "production", HOST: "0.0.0.0", PORT: "3001" }, /cannot be enabled in production/],
   ])("rejects incomplete or unsafe OIDC config %#", (oidcValues, expected) => {
     expect(() => parseServiceConfig({ ...validEnvironment, ...oidcValues })).toThrow(expected);
   });

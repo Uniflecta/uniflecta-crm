@@ -13,6 +13,7 @@ export interface ServiceConfig {
   readonly allowTestIdentityHeader: boolean;
   readonly localAuthenticationEnabled: boolean;
   readonly localAuthenticationMinimumPasswordLength: number;
+  readonly browserSignInEnabled: boolean;
   readonly oidc: OidcServiceConfig | null;
 }
 
@@ -20,6 +21,11 @@ export interface OidcServiceConfig {
   readonly issuer: string;
   readonly audience: string;
   readonly jwksUri: string;
+  readonly clientId: string;
+  readonly clientSecret: string;
+  readonly redirectUri: string;
+  readonly publicOrigin: string;
+  readonly sessionEncryptionKey: Buffer;
 }
 
 export class ConfigurationError extends Error {
@@ -112,20 +118,29 @@ export function parseServiceConfig(
     128,
     "LOCAL_AUTHENTICATION_MIN_PASSWORD_LENGTH",
   );
+  const browserSignInEnabled = parseBoolean(values.BROWSER_SIGN_IN_ENABLED, "BROWSER_SIGN_IN_ENABLED");
+  if (browserSignInEnabled && isProduction) {
+    throw new ConfigurationError("BROWSER_SIGN_IN_ENABLED cannot be enabled in production before the M09 production gates are approved and verified.");
+  }
 
   const oidcIssuer = values.OIDC_ISSUER?.trim();
   const oidcAudience = values.OIDC_AUDIENCE?.trim();
   const oidcJwksUri = values.OIDC_JWKS_URI?.trim();
-  const oidcValues = [oidcIssuer, oidcAudience, oidcJwksUri];
+  const oidcClientId = values.OIDC_CLIENT_ID?.trim();
+  const oidcClientSecret = values.OIDC_CLIENT_SECRET;
+  const oidcRedirectUri = values.OIDC_REDIRECT_URI?.trim();
+  const oidcPublicOrigin = values.OIDC_PUBLIC_ORIGIN?.trim();
+  const rawSessionEncryptionKey = values.OIDC_SESSION_ENCRYPTION_KEY?.trim();
+  const oidcValues = [oidcIssuer, oidcAudience, oidcJwksUri, oidcClientId, oidcClientSecret, oidcRedirectUri, oidcPublicOrigin, rawSessionEncryptionKey];
   const oidcConfigured = oidcValues.some(Boolean);
   if (oidcConfigured && !oidcValues.every(Boolean)) {
     throw new ConfigurationError(
-      "OIDC_ISSUER, OIDC_AUDIENCE, and OIDC_JWKS_URI must be configured together.",
+      "OIDC issuer, audience, JWKS, client, callback, and session-key settings must be configured together.",
     );
   }
   if (isProduction && !oidcConfigured) {
     throw new ConfigurationError(
-      "OIDC_ISSUER, OIDC_AUDIENCE, and OIDC_JWKS_URI must be configured in production.",
+      "OIDC issuer, audience, JWKS, client, callback, and session-key settings must be configured in production.",
     );
   }
   const oidc = oidcConfigured
@@ -133,6 +148,11 @@ export function parseServiceConfig(
         issuer: validateOidcUrl(oidcIssuer!, "OIDC_ISSUER", environment),
         audience: oidcAudience!,
         jwksUri: validateOidcUrl(oidcJwksUri!, "OIDC_JWKS_URI", environment),
+        clientId: boundedText(oidcClientId!, "OIDC_CLIENT_ID", 1, 512),
+        clientSecret: boundedText(oidcClientSecret!, "OIDC_CLIENT_SECRET", 1, 4_096),
+        redirectUri: validateRedirectUri(oidcRedirectUri!, environment),
+        publicOrigin: validatePublicOrigin(oidcPublicOrigin!, environment),
+        sessionEncryptionKey: parseEncryptionKey(rawSessionEncryptionKey!),
       }
     : null;
   if (oidc && oidc.audience.length > 512) {
@@ -152,8 +172,57 @@ export function parseServiceConfig(
     allowTestIdentityHeader,
     localAuthenticationEnabled,
     localAuthenticationMinimumPasswordLength,
+    browserSignInEnabled,
     oidc,
   };
+}
+
+function boundedText(value: string, name: string, minimum: number, maximum: number): string {
+  if (value.length < minimum || value.length > maximum || /[\u0000-\u001f\u007f]/u.test(value)) {
+    throw new ConfigurationError(`${name} must be a bounded non-empty value.`);
+  }
+  return value;
+}
+
+function validateRedirectUri(rawValue: string, environment: ServiceConfig["environment"]): string {
+  let url: URL;
+  try {
+    url = new URL(rawValue);
+  } catch {
+    throw new ConfigurationError("OIDC_REDIRECT_URI must be a valid absolute URL.");
+  }
+  const localHttpAllowed = environment !== "production" && url.protocol === "http:" &&
+    ["localhost", "127.0.0.1", "::1"].includes(url.hostname);
+  if ((url.protocol !== "https:" && !localHttpAllowed) || url.username || url.password || url.hash || url.search) {
+    throw new ConfigurationError("OIDC_REDIRECT_URI must be an HTTPS callback URL without credentials, query, or fragment.");
+  }
+  return url.toString();
+}
+
+function validatePublicOrigin(rawValue: string, environment: ServiceConfig["environment"]): string {
+  let url: URL;
+  try {
+    url = new URL(rawValue);
+  } catch {
+    throw new ConfigurationError("OIDC_PUBLIC_ORIGIN must be a valid absolute URL origin.");
+  }
+  const localHttpAllowed = environment !== "production" && url.protocol === "http:" &&
+    ["localhost", "127.0.0.1", "::1"].includes(url.hostname);
+  if ((url.protocol !== "https:" && !localHttpAllowed) || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+    throw new ConfigurationError("OIDC_PUBLIC_ORIGIN must be an HTTPS origin without credentials, path, query, or fragment.");
+  }
+  return url.origin;
+}
+
+function parseEncryptionKey(value: string): Buffer {
+  if (!/^[A-Za-z0-9_-]{43}$/u.test(value)) {
+    throw new ConfigurationError("OIDC_SESSION_ENCRYPTION_KEY must be a base64url-encoded 256-bit key.");
+  }
+  const key = Buffer.from(value, "base64url");
+  if (key.length !== 32) {
+    throw new ConfigurationError("OIDC_SESSION_ENCRYPTION_KEY must be a base64url-encoded 256-bit key.");
+  }
+  return key;
 }
 
 function parseTrustedProxyRanges(rawValue: string | undefined): readonly string[] {

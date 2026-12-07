@@ -23,6 +23,7 @@ export interface TenantMembershipResolver {
   resolveMembership(
     identity: VerifiedIdentity,
     tenantId: string,
+    request?: FastifyRequest,
   ): Promise<ActorContext | null>;
 }
 
@@ -166,7 +167,7 @@ export async function resolveActorContext(
 
   let membership: ActorContext | null;
   try {
-    membership = await membershipResolver.resolveMembership(identity, tenantHeader);
+    membership = await membershipResolver.resolveMembership(identity, tenantHeader, request);
   } catch (error) {
     if (error instanceof MembershipResolutionUnavailableError) {
       throw contextError("dependency_unavailable");

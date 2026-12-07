@@ -1,11 +1,20 @@
 import { parseServiceConfig } from "./config.js";
 import { createDatabase } from "./persistence/database.js";
 import { denyAllAuthorization } from "./security/authorization.js";
-import type {
-  IdentityProvider,
-  TenantMembershipResolver,
+import { OidcBrowserFlow } from "./security/oidc-browser-flow.js";
+import { createBrowserAuthRoutes } from "./security/browser-auth-routes.js";
+import {
+  AesGcmTokenProtector,
+  createInteractiveLoginAuditAppendService,
+  DatabaseBrowserSessionStore,
+  DatabaseOidcLoginTransactionStore,
+} from "./security/browser-session-store.js";
+import {
+  type IdentityProvider,
+  type TenantMembershipResolver,
 } from "./security/tenant-context.js";
 import { createApplication } from "./server.js";
+import { browserSessionIdentityProvider, browserSessionMembershipResolver } from "./security/browser-auth-routes.js";
 
 // Deliberately fail closed until a verified identity provider and tenant
 // membership adapter are supplied by the M09 implementation.
@@ -24,15 +33,42 @@ const unconfiguredMembershipResolver: TenantMembershipResolver = {
 export async function start(): Promise<void> {
   const config = parseServiceConfig(process.env);
   const database = createDatabase(config);
+  const oidcBrowserFlow = config.oidc
+    ? new OidcBrowserFlow({ config: config.oidc, environment: config.environment })
+    : null;
+  const tokenProtector = config.oidc
+    ? new AesGcmTokenProtector(config.oidc.sessionEncryptionKey)
+    : null;
+  const browserSessions = tokenProtector
+    ? new DatabaseBrowserSessionStore(database, tokenProtector, createInteractiveLoginAuditAppendService())
+    : null;
+  const identityProvider: IdentityProvider = config.browserSignInEnabled && browserSessions
+    ? browserSessionIdentityProvider({ sessions: browserSessions })
+    : unconfiguredIdentityProvider;
+  const membershipResolver: TenantMembershipResolver = config.browserSignInEnabled && browserSessions
+    ? browserSessionMembershipResolver({ sessions: browserSessions })
+    : unconfiguredMembershipResolver;
   const app = createApplication({
     database,
     security: {
-      identityProvider: unconfiguredIdentityProvider,
-      membershipResolver: unconfiguredMembershipResolver,
+      identityProvider,
+      membershipResolver,
       authorization: denyAllAuthorization,
       allowTestIdentityHeader: config.allowTestIdentityHeader,
       trustedProxyRanges: config.trustedProxyRanges,
     },
+    ...(oidcBrowserFlow && tokenProtector && browserSessions ? {
+      browserAuthRoutes: createBrowserAuthRoutes({
+        database,
+        flow: oidcBrowserFlow,
+        sessions: browserSessions,
+        tokenProtector,
+        transactionStore: new DatabaseOidcLoginTransactionStore(database),
+        enabled: config.browserSignInEnabled,
+        environment: config.environment,
+      }),
+      browserSignInEnabled: config.browserSignInEnabled,
+    } : {}),
   });
 
   try {

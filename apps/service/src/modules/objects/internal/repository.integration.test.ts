@@ -47,6 +47,7 @@ describeIfDatabase("M04 repository PostgreSQL integration", () => {
       allowTestIdentityHeader: false,
       localAuthenticationEnabled: false,
       localAuthenticationMinimumPasswordLength: 15,
+      browserSignInEnabled: false,
       oidc: null,
     };
     serviceDatabase = createDatabase(config);

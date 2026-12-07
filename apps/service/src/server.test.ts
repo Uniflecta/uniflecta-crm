@@ -220,6 +220,45 @@ describe("createApplication", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  it("keeps browser sign-in unavailable unless the explicit release gate is enabled", async () => {
+    const app = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: securityDependencies(),
+      browserSignInEnabled: false,
+      browserAuthRoutes: async (auth) => {
+        auth.get("/auth/oidc/login", async () => ({ redirect: true }));
+      },
+      logger: false,
+    });
+
+    const response = await app.inject({ method: "GET", url: "/auth/oidc/login" });
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({
+      error: "Interactive sign-in is unavailable.",
+      code: "AUTH_UNAVAILABLE",
+    });
+    await app.close();
+  });
+
+  it("rejects cross-origin browser login initiation and does not redirect to an IdP", async () => {
+    const app = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: securityDependencies(),
+      browserSignInEnabled: true,
+      logger: false,
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/auth/oidc/login",
+      headers: { origin: "https://attacker.example", host: "crm.example.test" },
+      payload: { tenantId },
+    });
+    expect(response.statusCode).toBe(404);
+    expect(response.headers.location).toBeUndefined();
+    await app.close();
+  });
+
 
   it("exposes liveness and reports readiness without leaking database errors", async () => {
     const app = createApplication({

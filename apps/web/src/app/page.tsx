@@ -41,6 +41,12 @@ export default function HomePage() {
           <span aria-hidden="true" className="status-dot" />
           M01 foundation is underway
         </div>
+        <form action="/auth/oidc/login" method="post">
+          <label htmlFor="tenantId">Workspace ID</label>
+          <input id="tenantId" name="tenantId" required pattern="[0-9a-fA-F-]{36}" />
+          <input type="hidden" name="returnTo" value="/" />
+          <button type="submit">Sign in securely</button>
+        </form>
       </section>
 
       <section aria-label="Contacts and accounts" className="module-grid">

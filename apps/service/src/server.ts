@@ -52,6 +52,7 @@ export interface ServerSecurityDependencies {
   readonly allowTestIdentityHeader?: boolean;
   /** Exact trusted proxy addresses/CIDRs. Empty means forwarded headers are ignored. */
   readonly trustedProxyRanges?: readonly string[];
+  readonly browserSignInEnabled?: boolean;
 }
 
 export interface ApplicationOptions {
@@ -68,6 +69,8 @@ export interface ApplicationOptions {
     readonly timeWindowMs?: number;
     readonly store?: FastifyRateLimitStoreCtor;
   };
+  readonly browserAuthRoutes?: FastifyPluginAsync;
+  readonly browserSignInEnabled?: boolean;
 }
 
 const liveResponse = Type.Object({ status: Type.Literal("ok") });
@@ -168,6 +171,7 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
     reply.header("x-frame-options", "DENY");
     reply.header("referrer-policy", "no-referrer");
     reply.header("permissions-policy", "camera=(), microphone=(), geolocation=()");
+    reply.header("content-security-policy", "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; upgrade-insecure-requests");
     reply.header("cache-control", "no-store");
     return payload;
   });
@@ -288,6 +292,23 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
   app.addHook("onClose", async () => {
     await options.database.close();
   });
+
+  if (options.browserAuthRoutes) {
+    app.register(async (auth) => {
+      auth.addHook("onRequest", async (request, reply) => {
+        if (options.browserSignInEnabled !== true) {
+          return reply.status(503).send({
+            error: "Interactive sign-in is unavailable.",
+            code: "AUTH_UNAVAILABLE",
+          });
+        }
+        if ((request.headers.cookie?.length ?? 0) > 8_192) {
+          return reply.status(400).send({ error: "The request is invalid.", code: "AUTH_REQUEST_INVALID" });
+        }
+      });
+      await auth.register(options.browserAuthRoutes!);
+    });
+  }
 
   app.register(async (api) => {
     api.get(

@@ -423,6 +423,56 @@ export const securitySessions = pgTable(
   ],
 );
 
+export const browserSessions = pgTable(
+  "browser_sessions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sessionIdHash: text("session_id_hash").notNull().unique(),
+    actorId: uuid("actor_id").notNull().references(() => actors.id),
+    tenantId: uuid("tenant_id").notNull().references(() => tenants.id),
+    membershipId: uuid("membership_id").notNull(),
+    issuer: text("issuer").notNull(),
+    subject: text("subject").notNull(),
+    actorSecurityVersion: integer("actor_security_version").notNull(),
+    encryptedAccessToken: text("encrypted_access_token").notNull(),
+    tokenExpiresAt: timestamp("token_expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
+    idleExpiresAt: timestamp("idle_expires_at", { withTimezone: true }).notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("browser_sessions_actor_idx").on(table.actorId, table.expiresAt),
+    uniqueIndex("browser_sessions_tenant_membership_hash_uq").on(table.tenantId, table.membershipId, table.sessionIdHash),
+    foreignKey({ name: "browser_sessions_membership_fk", columns: [table.tenantId, table.membershipId, table.actorId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.id, tenantMemberships.actorId] }),
+    check("browser_sessions_hash_ck", sql`${table.sessionIdHash} ~ '^[A-Za-z0-9_-]{43}$'`),
+    check("browser_sessions_subject_ck", sql`length(trim(${table.subject})) BETWEEN 1 AND 256`),
+    check("browser_sessions_version_ck", sql`${table.actorSecurityVersion} > 0`),
+    check("browser_sessions_period_ck", sql`${table.idleExpiresAt} <= ${table.expiresAt} AND ${table.expiresAt} > ${table.createdAt}`),
+  ],
+);
+
+export const browserLoginTransactions = pgTable(
+  "browser_login_transactions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    cookieIdHash: text("cookie_id_hash").notNull().unique(),
+    state: text("state").notNull(),
+    nonce: text("nonce").notNull(),
+    codeVerifier: text("code_verifier").notNull(),
+    tenantId: uuid("tenant_id").notNull(),
+    returnTo: text("return_to").notNull().default("/"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    index("browser_login_transactions_expiry_idx").on(table.expiresAt),
+    check("browser_login_transactions_state_ck", sql`length(${table.state}) BETWEEN 32 AND 256`),
+    check("browser_login_transactions_nonce_ck", sql`length(${table.nonce}) BETWEEN 32 AND 256`),
+    check("browser_login_transactions_verifier_ck", sql`length(${table.codeVerifier}) BETWEEN 43 AND 128`),
+  ],
+);
+
 export const serviceIdentities = pgTable(
   "service_identities",
   {

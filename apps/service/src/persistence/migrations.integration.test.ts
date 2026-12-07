@@ -114,7 +114,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "INSERT INTO opportunity_contacts (tenant_id, opportunity_id, contact_id, role_key) VALUES ($1, $2, $3, 'decision_maker')",
       [legacyTenantId, legacyOpportunityId, legacyContactId],
     );
-    await applyMigrations(upgradeDatabasePool, 14, 15);
+    await applyMigrations(upgradeDatabasePool, 14, 16);
   }, 30_000);
 
   afterAll(async () => {
@@ -141,7 +141,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const result = await cleanDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(result.rows[0].count).toBe(15);
+    expect(result.rows[0].count).toBe(16);
 
     const requiredTables = [
       "tenants",
@@ -158,6 +158,8 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "policy_revisions",
       "access_grants",
       "security_sessions",
+      "browser_sessions",
+      "browser_login_transactions",
       "service_identities",
       "contacts",
       "accounts",
@@ -223,7 +225,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const migrations = await upgradeDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(migrations.rows[0].count).toBe(15);
+    expect(migrations.rows[0].count).toBe(16);
   });
 
   it("enforces M04 exact revision pins, tenant-safe relationship targets, and restrictive deletion", async () => {
@@ -337,6 +339,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
       allowTestIdentityHeader: false,
       localAuthenticationEnabled: false,
       localAuthenticationMinimumPasswordLength: 15,
+      browserSignInEnabled: false,
       oidc: null,
     };
     const database = createDatabase(config);
@@ -421,6 +424,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
       allowTestIdentityHeader: false,
       localAuthenticationEnabled: false,
       localAuthenticationMinimumPasswordLength: 15,
+      browserSignInEnabled: false,
       oidc: null,
     };
     const database = createDatabase(config);
