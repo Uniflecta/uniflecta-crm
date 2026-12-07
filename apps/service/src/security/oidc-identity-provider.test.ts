@@ -126,6 +126,19 @@ describe("OidcIdentityProvider", () => {
     await expect(provider.authenticate(request(token))).rejects.toBeInstanceOf(IdentityProviderUnavailableError);
   });
 
+  it("reports readiness only when the configured JWKS endpoint serves a non-empty key set", async () => {
+    const healthKey = await makeSigningKey("health-key");
+    const fetch = vi.fn(async () => jwksResponse([healthKey.jwk])) as typeof globalThis.fetch;
+    const provider = makeProvider(fetch);
+    await expect(provider.checkHealth()).resolves.toBeUndefined();
+    expect(fetch).toHaveBeenCalledWith(jwksUri, expect.objectContaining({ method: "GET" }));
+
+    const unavailableProvider = makeProvider(
+      vi.fn(async () => new Response("private detail", { status: 503 })) as typeof globalThis.fetch,
+    );
+    await expect(unavailableProvider.checkHealth()).rejects.toBeInstanceOf(IdentityProviderUnavailableError);
+  });
+
   it("rejects malformed optional claims instead of silently dropping them", async () => {
     const signingKey = await makeSigningKey("key-1");
     const fetch = vi.fn(async () => jwksResponse([signingKey.jwk])) as typeof globalThis.fetch;

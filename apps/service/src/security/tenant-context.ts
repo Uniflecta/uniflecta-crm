@@ -17,14 +17,16 @@ const UUID_PATTERN =
 
 export interface IdentityProvider {
   authenticate(request: FastifyRequest): Promise<VerifiedIdentity | null>;
+  checkHealth?(): Promise<void>;
 }
 
 export interface TenantMembershipResolver {
   resolveMembership(
     identity: VerifiedIdentity,
     tenantId: string,
-    request?: FastifyRequest,
+    request: FastifyRequest,
   ): Promise<ActorContext | null>;
+  checkHealth?(): Promise<void>;
 }
 
 export interface AuthenticatedIdentityProvider {
@@ -37,50 +39,48 @@ export class DatabaseTenantMembershipResolver
 {
   constructor(private readonly database: Pick<ServiceDatabase, "orm">) {}
 
+  async checkHealth(): Promise<void> {
+    try {
+      await this.database.orm.select({ tenantId: tenants.id }).from(tenants).limit(1);
+    } catch {
+      throw new MembershipResolutionUnavailableError();
+    }
+  }
+
   async resolveMembership(
     identity: VerifiedIdentity,
     tenantId: string,
   ): Promise<ActorContext | null> {
     try {
-      const linkedActors = await this.database.orm
-        .select({ actorId: identityProviderLinks.actorId })
-        .from(identityProviderLinks)
-        .where(
-          and(
-            eq(identityProviderLinks.issuer, identity.issuer),
-            eq(identityProviderLinks.subject, identity.subjectId),
-            eq(identityProviderLinks.status, "active"),
-          ),
-        )
-        .limit(2);
-
-      if (linkedActors.length !== 1) return null;
-      const [linkedActor] = linkedActors;
-
       const memberships = await this.database.orm
         .select({
           actorId: actors.id,
           tenantId: tenantMemberships.tenantId,
           membershipId: tenantMemberships.id,
+          membershipVersion: tenantMemberships.version,
         })
         .from(tenantMemberships)
         .innerJoin(actors, eq(tenantMemberships.actorId, actors.id))
         .innerJoin(tenants, eq(tenantMemberships.tenantId, tenants.id))
+        .innerJoin(identityProviderLinks, eq(identityProviderLinks.actorId, actors.id))
         .where(
           and(
-            eq(actors.id, linkedActor.actorId),
+            eq(identityProviderLinks.issuer, identity.issuer),
+            eq(identityProviderLinks.subject, identity.subjectId),
+            eq(identityProviderLinks.status, "active"),
             eq(tenantMemberships.tenantId, tenantId),
             eq(actors.status, "active"),
             eq(tenantMemberships.status, "active"),
-            sql`${tenantMemberships.effectiveFrom} <= now()`,
-            sql`${tenantMemberships.effectiveUntil} IS NULL OR ${tenantMemberships.effectiveUntil} > now()`,
+            sql`(${tenantMemberships.effectiveFrom} <= now())`,
+            sql`(${tenantMemberships.effectiveUntil} IS NULL OR ${tenantMemberships.effectiveUntil} > now())`,
             eq(tenants.status, "active"),
           ),
         )
         .limit(2);
 
-      // Multiple active links for one issuer+subject indicate corrupt/ambiguous
-      // mapping; never select an arbitrary local actor.
+      // Resolve identity mapping and membership in one statement so the
+      // authority check uses one database snapshot. Never choose an arbitrary
+      // actor or membership if the authoritative state is ambiguous.
       if (memberships.length !== 1) return null;
 
       const [resolved] = memberships;
@@ -91,6 +91,7 @@ export class DatabaseTenantMembershipResolver
         actorId: resolved.actorId,
         tenantId: resolved.tenantId,
         membershipId: resolved.membershipId,
+        membershipVersion: resolved.membershipVersion,
       };
     } catch {
       throw new MembershipResolutionUnavailableError();
@@ -130,6 +131,36 @@ function contextError(reason: InternalSecurityReason): RequestContextError {
   return new RequestContextError(error.statusCode, error.code, error.message, reason);
 }
 
+function isBoundedText(value: unknown, maximum: number): value is string {
+  return typeof value === "string" && value.trim().length > 0 && value === value.trim() && value.length <= maximum &&
+    !/[\u0000-\u001f\u007f]/u.test(value);
+}
+
+function isVerifiedIdentity(value: unknown): value is VerifiedIdentity {
+  if (typeof value !== "object" || value === null) return false;
+  const identity = value as Partial<VerifiedIdentity>;
+  return identity.contractVersion === "m09.v1" &&
+    isBoundedText(identity.issuer, 2048) &&
+    isBoundedText(identity.subjectId, 256) &&
+    (identity.authenticatedAt === undefined ||
+      (typeof identity.authenticatedAt === "string" &&
+        Number.isFinite(Date.parse(identity.authenticatedAt)))) &&
+    (identity.assurance === undefined || isBoundedText(identity.assurance, 128));
+}
+
+function isActorContext(value: unknown): value is ActorContext {
+  if (typeof value !== "object" || value === null) return false;
+  const membership = value as Partial<ActorContext>;
+  return membership.contractVersion === "m09.v1" &&
+    isBoundedText(membership.issuer, 2048) &&
+    isBoundedText(membership.subjectId, 256) &&
+    typeof membership.tenantId === "string" && UUID_PATTERN.test(membership.tenantId) &&
+    typeof membership.actorId === "string" && UUID_PATTERN.test(membership.actorId) &&
+    typeof membership.membershipId === "string" && UUID_PATTERN.test(membership.membershipId) &&
+    (membership.membershipVersion === undefined ||
+      (Number.isInteger(membership.membershipVersion) && membership.membershipVersion >= 0));
+}
+
 /**
  * Resolves tenant context from a verified identity and a membership lookup.
  * The tenant header is an untrusted selector; it never grants membership.
@@ -156,12 +187,7 @@ export async function resolveActorContext(
     }
     throw contextError("dependency_unavailable");
   }
-  if (
-    !identity ||
-    identity.contractVersion !== "m09.v1" ||
-    identity.issuer.trim() === "" ||
-    identity.subjectId.trim() === ""
-  ) {
+  if (!isVerifiedIdentity(identity)) {
     throw contextError("unauthenticated");
   }
 
@@ -175,13 +201,10 @@ export async function resolveActorContext(
     throw contextError("dependency_unavailable");
   }
   if (
-    !membership ||
-    membership.contractVersion !== "m09.v1" ||
+    !isActorContext(membership) ||
     membership.issuer !== identity.issuer ||
     membership.subjectId !== identity.subjectId ||
-    membership.tenantId.toLowerCase() !== tenantHeader.toLowerCase() ||
-    !UUID_PATTERN.test(membership.actorId) ||
-    !UUID_PATTERN.test(membership.membershipId)
+    membership.tenantId.toLowerCase() !== tenantHeader.toLowerCase()
   ) {
     throw contextError("membership_inactive");
   }
@@ -189,10 +212,13 @@ export async function resolveActorContext(
   return Object.freeze({
     contractVersion: "m09.v1",
     issuer: identity.issuer,
-    subjectId: membership.subjectId,
+    subjectId: identity.subjectId,
     actorId: membership.actorId,
     tenantId: membership.tenantId,
     membershipId: membership.membershipId,
+    ...(membership.membershipVersion === undefined
+      ? {}
+      : { membershipVersion: membership.membershipVersion }),
     ...(identity.authenticatedAt ? { authenticatedAt: identity.authenticatedAt } : {}),
     ...(identity.assurance ? { assurance: identity.assurance } : {}),
   });

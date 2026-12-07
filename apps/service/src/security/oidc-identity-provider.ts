@@ -153,6 +153,28 @@ export class OidcIdentityProvider implements IdentityProvider {
       throw new IdentityProviderUnavailableError();
     }
   }
+
+  /** Readiness probe: verify the configured signing-key endpoint is reachable. */
+  async checkHealth(): Promise<void> {
+    try {
+      const response = await (this.options.fetch ?? globalThis.fetch)(this.options.jwksUri, {
+        method: "GET",
+        headers: { accept: "application/json" },
+        signal: AbortSignal.timeout(3_000),
+      });
+      if (!response.ok) throw new Error("JWKS endpoint is unavailable.");
+      const payload: unknown = await response.json();
+      if (
+        typeof payload !== "object" || payload === null ||
+        !Array.isArray((payload as { keys?: unknown }).keys) ||
+        (payload as { keys: unknown[] }).keys.length === 0
+      ) {
+        throw new Error("JWKS endpoint returned an invalid key set.");
+      }
+    } catch {
+      throw new IdentityProviderUnavailableError();
+    }
+  }
 }
 
 function isCredentialRejection(error: unknown): boolean {

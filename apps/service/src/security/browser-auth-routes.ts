@@ -135,10 +135,9 @@ export function createBrowserAuthRoutes(options: BrowserAuthRoutesOptions): Fast
 
 export function browserSessionIdentityProvider(options: {
   readonly sessions: DatabaseBrowserSessionStore;
-}): {
-  authenticate(request: FastifyRequest): Promise<import("./identity-types.js").VerifiedIdentity | null>;
-} {
+}): import("./tenant-context.js").IdentityProvider {
   return {
+    checkHealth: () => options.sessions.checkHealth(),
     async authenticate(request) {
       const sessionId = readCookie(request, BROWSER_SESSION_COOKIE);
       const tenantId = singleHeader(request, "x-tenant-id");
@@ -151,14 +150,9 @@ export function browserSessionIdentityProvider(options: {
 
 export function browserSessionMembershipResolver(options: {
   readonly sessions: DatabaseBrowserSessionStore;
-}): {
-  resolveMembership(
-    identity: import("./identity-types.js").VerifiedIdentity,
-    tenantId: string,
-    request: FastifyRequest,
-  ): Promise<import("./identity-types.js").ActorContext | null>;
-} {
+}): import("./tenant-context.js").TenantMembershipResolver {
   return {
+    checkHealth: () => options.sessions.checkHealth(),
     async resolveMembership(identity, tenantId, request) {
       const sessionId = readCookie(request, BROWSER_SESSION_COOKIE);
       if (!sessionId) return null;

@@ -6,6 +6,8 @@ export interface ActorContext {
   readonly actorId: string;
   readonly tenantId: string;
   readonly membershipId: string;
+  /** Authoritative membership revision used by downstream policy checks. */
+  readonly membershipVersion?: number;
   readonly authenticatedAt?: string;
   readonly assurance?: string;
 }

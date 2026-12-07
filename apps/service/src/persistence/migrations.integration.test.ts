@@ -10,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDatabase } from "./database.js";
 import type { ServiceConfig } from "../config.js";
 import { createOperationContext } from "../security/operation-context.js";
+import { DatabaseTenantMembershipResolver } from "../security/tenant-context.js";
 import { AuditAppendService, AuditCaptureError, AuditEventRegistry } from "../modules/audit/append.js";
 import * as schema from "./schema.js";
 
@@ -229,6 +230,66 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
     expect(migrations.rows[0].count).toBe(17);
+  });
+
+  it("resolves only the selected active, effective tenant membership for a verified identity", async () => {
+    const tenantId = randomUUID();
+    const otherTenantId = randomUUID();
+    const actorId = randomUUID();
+    const expiredActorId = randomUUID();
+    const futureActorId = randomUUID();
+    const resolver = new DatabaseTenantMembershipResolver({
+      orm: drizzle(cleanDatabasePool, { schema }),
+    });
+    const identity = {
+      contractVersion: "m09.v1" as const,
+      issuer: "https://identity.example.test",
+      subjectId: `resolver-${randomUUID()}`,
+    };
+
+    await cleanDatabasePool.query(
+      "INSERT INTO tenants (id, name) VALUES ($1, 'Resolver tenant'), ($2, 'Other resolver tenant')",
+      [tenantId, otherTenantId],
+    );
+    await cleanDatabasePool.query(
+      "INSERT INTO actors (id, subject_id) VALUES ($1, 'active'), ($2, 'expired'), ($3, 'future')",
+      [actorId, expiredActorId, futureActorId],
+    );
+    await cleanDatabasePool.query(
+      `INSERT INTO identity_provider_links (actor_id, issuer, subject, status)
+       VALUES ($1, $2, $3, 'active'), ($4, $2, $5, 'active'), ($6, $2, $7, 'active')`,
+      [actorId, identity.issuer, identity.subjectId, expiredActorId, `${identity.subjectId}-expired`, futureActorId, `${identity.subjectId}-future`],
+    );
+    await cleanDatabasePool.query(
+      `INSERT INTO tenant_memberships (tenant_id, actor_id, status, effective_from, effective_until)
+       VALUES ($1, $2, 'active', now() - interval '1 day', NULL),
+              ($3, $2, 'active', now() - interval '1 day', NULL),
+              ($1, $4, 'active', now() - interval '2 days', now() - interval '1 day'),
+              ($1, $5, 'active', now() + interval '1 day', NULL)`,
+      [tenantId, actorId, otherTenantId, expiredActorId, futureActorId],
+    );
+
+    const selected = await resolver.resolveMembership(identity, tenantId);
+    expect(selected).toMatchObject({
+      contractVersion: "m09.v1",
+      issuer: identity.issuer,
+      subjectId: identity.subjectId,
+      actorId,
+      tenantId,
+      membershipVersion: 1,
+    });
+    expect(Object.isFrozen(selected)).toBe(false); // The request boundary creates the frozen public context.
+    await expect(resolver.resolveMembership(identity, otherTenantId)).resolves.toMatchObject({
+      actorId,
+      tenantId: otherTenantId,
+    });
+    await expect(resolver.resolveMembership({ ...identity, subjectId: `${identity.subjectId}-expired` }, tenantId))
+      .resolves.toBeNull();
+    await expect(resolver.resolveMembership({ ...identity, subjectId: `${identity.subjectId}-future` }, tenantId))
+      .resolves.toBeNull();
+
+    await cleanDatabasePool.query("UPDATE tenants SET status = 'suspended' WHERE id = $1", [tenantId]);
+    await expect(resolver.resolveMembership(identity, tenantId)).resolves.toBeNull();
   });
 
   it("enforces M04 exact revision pins, tenant-safe relationship targets, and restrictive deletion", async () => {

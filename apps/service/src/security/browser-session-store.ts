@@ -138,6 +138,14 @@ export class DatabaseBrowserSessionStore {
     private readonly audit: AuditAppendService,
   ) {}
 
+  async checkHealth(): Promise<void> {
+    try {
+      await this.database.orm.select({ tenantId: tenants.id }).from(tenants).limit(1);
+    } catch {
+      throw new Error("Browser session storage is unavailable.");
+    }
+  }
+
   async create(
     sessionId: string,
     tenantId: string,
@@ -165,6 +173,7 @@ export class DatabaseBrowserSessionStore {
     if (!actor) throw new InvalidBrowserIdentityError();
     const membershipRows = await transaction.select({
       membershipId: tenantMemberships.id,
+      membershipVersion: tenantMemberships.version,
     }).from(tenantMemberships)
       .innerJoin(tenants, eq(tenantMemberships.tenantId, tenants.id))
       .where(and(
@@ -204,6 +213,7 @@ export class DatabaseBrowserSessionStore {
       actorId,
       tenantId,
       membershipId,
+      membershipVersion: membershipRows[0].membershipVersion,
       ...(identity.authenticatedAt ? { authenticatedAt: identity.authenticatedAt } : {}),
       ...(identity.assurance ? { assurance: identity.assurance } : {}),
     });
@@ -270,7 +280,10 @@ export class DatabaseBrowserSessionStore {
       return null;
     }
 
-    const memberships = await this.database.orm.select({ id: tenantMemberships.id })
+    const memberships = await this.database.orm.select({
+      id: tenantMemberships.id,
+      version: tenantMemberships.version,
+    })
       .from(tenantMemberships).innerJoin(tenants, eq(tenantMemberships.tenantId, tenants.id))
       .where(and(
         eq(tenantMemberships.id, row.membershipId), eq(tenantMemberships.actorId, row.actorId),
@@ -300,6 +313,7 @@ export class DatabaseBrowserSessionStore {
     const actorContext: ActorContext = Object.freeze({
       contractVersion: "m09.v1", issuer: row.issuer, subjectId: row.subject,
       actorId: row.actorId, tenantId, membershipId: memberships[0].id,
+      membershipVersion: memberships[0].version,
     });
     return {
       identity,

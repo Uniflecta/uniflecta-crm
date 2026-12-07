@@ -3,6 +3,7 @@ import { createDatabase } from "./persistence/database.js";
 import { denyAllAuthorization } from "./security/authorization.js";
 import { OidcBrowserFlow } from "./security/oidc-browser-flow.js";
 import { createBrowserAuthRoutes } from "./security/browser-auth-routes.js";
+import { OidcIdentityProvider } from "./security/oidc-identity-provider.js";
 import {
   AesGcmTokenProtector,
   createBrowserSessionAuditAppendService,
@@ -12,12 +13,14 @@ import {
 import {
   type IdentityProvider,
   type TenantMembershipResolver,
+  DatabaseTenantMembershipResolver,
 } from "./security/tenant-context.js";
 import { createApplication } from "./server.js";
 import { browserSessionIdentityProvider, browserSessionMembershipResolver } from "./security/browser-auth-routes.js";
 
-// Deliberately fail closed until a verified identity provider and tenant
-// membership adapter are supplied by the M09 implementation.
+// Non-production instances without configured OIDC remain fail-closed. The
+// production config parser requires OIDC configuration, so these adapters
+// cannot be selected by a production startup.
 const unconfiguredIdentityProvider: IdentityProvider = {
   async authenticate() {
     return null;
@@ -44,12 +47,22 @@ export async function start(): Promise<void> {
     : null;
   const identityProvider: IdentityProvider = config.browserSignInEnabled && browserSessions
     ? browserSessionIdentityProvider({ sessions: browserSessions })
-    : unconfiguredIdentityProvider;
+    : config.oidc
+      ? new OidcIdentityProvider({
+          issuer: config.oidc.issuer,
+          audience: config.oidc.audience,
+          jwksUri: config.oidc.jwksUri,
+          environment: config.environment,
+        })
+      : unconfiguredIdentityProvider;
   const membershipResolver: TenantMembershipResolver = config.browserSignInEnabled && browserSessions
     ? browserSessionMembershipResolver({ sessions: browserSessions })
-    : unconfiguredMembershipResolver;
+    : config.oidc
+      ? new DatabaseTenantMembershipResolver(database)
+      : unconfiguredMembershipResolver;
   const app = createApplication({
     database,
+    trustedResolutionRequired: config.environment === "production",
     security: {
       identityProvider,
       membershipResolver,

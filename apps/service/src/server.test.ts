@@ -281,6 +281,44 @@ describe("createApplication", () => {
     await app.close();
   });
 
+  it("includes trusted adapter health in readiness when production resolution is required", async () => {
+    const identityProvider = {
+      ...securityDependencies().identityProvider,
+      checkHealth: vi.fn(async () => undefined),
+    };
+    const membershipResolver = {
+      ...securityDependencies().membershipResolver,
+      checkHealth: vi.fn(async () => undefined),
+    };
+    const app = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: { ...securityDependencies(), identityProvider, membershipResolver },
+      trustedResolutionRequired: true,
+      logger: false,
+    });
+    const ready = await app.inject({ method: "GET", url: "/health/ready" });
+    expect(ready.statusCode).toBe(200);
+    expect(identityProvider.checkHealth).toHaveBeenCalledOnce();
+    expect(membershipResolver.checkHealth).toHaveBeenCalledOnce();
+    await app.close();
+
+    const unavailableApp = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: {
+        ...securityDependencies(),
+        identityProvider: { authenticate: async () => null, checkHealth: async () => { throw new Error("provider URL"); } },
+        membershipResolver: { resolveMembership: async () => null, checkHealth: async () => undefined },
+      },
+      trustedResolutionRequired: true,
+      logger: false,
+    });
+    const unavailable = await unavailableApp.inject({ method: "GET", url: "/health/ready" });
+    expect(unavailable.statusCode).toBe(503);
+    expect(unavailable.json()).toEqual({ status: "not_ready" });
+    expect(unavailable.body).not.toContain("provider URL");
+    await unavailableApp.close();
+  });
+
   it("publishes a deterministic OpenAPI contract for only implemented public routes", async () => {
     const app = createApplication({
       database: { ping: async () => undefined, close: async () => undefined },
@@ -487,6 +525,70 @@ describe("createApplication", () => {
     });
     expect(operationContext.requestId).toBe(response.headers["x-correlation-id"]);
     await app.close();
+  });
+
+  it("keeps test-header identity isolated and rejects it unless explicitly enabled", async () => {
+    const app = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: securityDependencies(),
+      tenantRoutes: operationContextRoutes,
+      logger: false,
+    });
+    const response = await app.inject({
+      method: "GET",
+      url: "/operation-context",
+      headers: { "x-tenant-id": tenantId, "x-test-subject-id": "forged-subject" },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().actor.subjectId).toBe(subjectId);
+    await app.close();
+
+    const testHeaderApp = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: { ...securityDependencies(), allowTestIdentityHeader: true },
+      tenantRoutes: operationContextRoutes,
+      logger: false,
+    });
+    const testHeaderResponse = await testHeaderApp.inject({
+      method: "GET",
+      url: "/operation-context",
+      headers: { "x-tenant-id": tenantId, "x-test-subject-id": "test-only-subject" },
+    });
+    expect(testHeaderResponse.statusCode).toBe(200);
+    expect(testHeaderResponse.json().actor.subjectId).toBe("test-only-subject");
+    expect(testHeaderResponse.json().actor.issuer).toBe("urn:uniflecta:test-identity");
+    await testHeaderApp.close();
+  });
+
+  it("fails protected requests closed when either trusted adapter is unavailable", async () => {
+    const cases = [
+      {
+        identityProvider: { authenticate: async () => { throw new Error("provider secret detail"); } },
+        membershipResolver: securityDependencies().membershipResolver,
+      },
+      {
+        identityProvider: securityDependencies().identityProvider,
+        membershipResolver: { resolveMembership: async () => { throw new Error("database detail"); } },
+      },
+    ] as const;
+
+    for (const adapters of cases) {
+      const app = createApplication({
+        database: { ping: async () => undefined, close: async () => undefined },
+        security: { ...securityDependencies(), ...adapters },
+        tenantRoutes: operationContextRoutes,
+        logger: false,
+      });
+      const response = await app.inject({
+        method: "GET",
+        url: "/operation-context",
+        headers: { "x-tenant-id": tenantId },
+      });
+      expect(response.statusCode).toBe(503);
+      expect(response.json().code).toBe("DEPENDENCY_UNAVAILABLE");
+      expect(response.body).not.toContain("detail");
+      await app.close();
+    }
   });
 
   it("rejects unauthenticated and non-member requests before route execution", async () => {

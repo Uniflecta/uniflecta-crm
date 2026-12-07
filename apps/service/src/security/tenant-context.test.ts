@@ -67,6 +67,9 @@ describe("resolveActorContext", () => {
         actorId,
         tenantId: resolvedTenant,
         membershipId,
+        membershipVersion: 4,
+        // Adapter-specific fields must never leak into the service context.
+        displayName: "Untrusted display value",
       }),
     };
 
@@ -83,8 +86,10 @@ describe("resolveActorContext", () => {
       actorId,
       tenantId,
       membershipId,
+      membershipVersion: 4,
     });
     expect(Object.isFrozen(context)).toBe(true);
+    expect("displayName" in context).toBe(false);
   });
 
   it("denies absent, mismatched, or malformed membership results", async () => {
@@ -121,6 +126,60 @@ describe("resolveActorContext", () => {
       statusCode: 401,
     });
     expect(resolveMembership).not.toHaveBeenCalled();
+  });
+
+  it("rejects malformed identity claims and invalid membership versions", async () => {
+    const resolveMembership = vi.fn(async () => null);
+    await expect(resolveActorContext(makeRequest(tenantId), {
+      authenticate: async () => ({ ...identity, issuer: ` ${identity.issuer} ` }),
+    }, { resolveMembership })).rejects.toMatchObject({ code: "UNAUTHENTICATED" });
+    expect(resolveMembership).not.toHaveBeenCalled();
+
+    await expect(resolveActorContext(makeRequest(tenantId), {
+      authenticate: async () => identity,
+    }, {
+      resolveMembership: async () => ({
+        contractVersion: "m09.v1",
+        issuer: identity.issuer,
+        subjectId,
+        actorId,
+        tenantId,
+        membershipId,
+        membershipVersion: -1,
+      }),
+    })).rejects.toMatchObject({ code: "TENANT_ACCESS_DENIED", statusCode: 403 });
+  });
+
+  it("does not trust actor or tenant fields returned by the identity adapter", async () => {
+    const forgedIdentity = {
+      ...identity,
+      actorId,
+      tenantId,
+      membershipId,
+      roles: ["administrator"],
+    };
+    const context = await resolveActorContext(makeRequest(tenantId), {
+      authenticate: async () => forgedIdentity,
+    }, {
+      resolveMembership: async (resolvedIdentity, resolvedTenant) => ({
+        contractVersion: "m09.v1",
+        issuer: resolvedIdentity.issuer,
+        subjectId: resolvedIdentity.subjectId,
+        actorId,
+        tenantId: resolvedTenant,
+        membershipId,
+      }),
+    });
+
+    expect(context).toEqual({
+      contractVersion: "m09.v1",
+      issuer: identity.issuer,
+      subjectId,
+      actorId,
+      tenantId,
+      membershipId,
+    });
+    expect("roles" in context).toBe(false);
   });
 
   it("maps identity and membership adapter failures to a generic dependency error", async () => {

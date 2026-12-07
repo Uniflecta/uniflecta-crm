@@ -12,11 +12,14 @@ import {
 } from "@fastify/type-provider-typebox";
 import type { ServiceDatabase } from "./persistence/database.js";
 import type { AuthorizationPolicy } from "./security/authorization.js";
+import { denyAllAuthorization } from "./security/authorization.js";
 import {
+  DatabaseTenantMembershipResolver,
   resolveActorContext,
   type IdentityProvider,
   type TenantMembershipResolver,
 } from "./security/tenant-context.js";
+import { OidcIdentityProvider } from "./security/oidc-identity-provider.js";
 import { createOperationContext } from "./security/operation-context.js";
 import {
   mapPublicApiError,
@@ -71,6 +74,8 @@ export interface ApplicationOptions {
   };
   readonly browserAuthRoutes?: FastifyPluginAsync;
   readonly browserSignInEnabled?: boolean;
+  /** Require live identity and active-membership adapter probes for readiness. */
+  readonly trustedResolutionRequired?: boolean;
 }
 
 const liveResponse = Type.Object({ status: Type.Literal("ok") });
@@ -344,6 +349,14 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
       async (_request, reply) => {
         try {
           await options.database.ping();
+          if (options.trustedResolutionRequired) {
+            const { identityProvider, membershipResolver } = options.security;
+            if (!identityProvider.checkHealth || !membershipResolver.checkHealth) {
+              return reply.status(503).send({ status: "not_ready" as const });
+            }
+            await identityProvider.checkHealth();
+            await membershipResolver.checkHealth();
+          }
           return reply.status(200).send({ status: "ready" as const });
         } catch {
           return reply.status(503).send({ status: "not_ready" as const });
@@ -394,6 +407,9 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
     };
 
     if (options.tenantRoutes) {
+      if (process.env.NODE_ENV !== "test") {
+        throw new Error("Generic tenant routes are available only as a test seam; production routes require an explicitly gated module plugin.");
+      }
       registerTenantRoutes(options.tenantRoutes);
     }
 
@@ -402,7 +418,8 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
       options.m01Routes &&
       m01Readiness?.identityProviderConfigured === true &&
       m01Readiness.activeMembershipResolverConfigured === true &&
-      m01Readiness.authorizationPolicyConfigured === true
+      m01Readiness.authorizationPolicyConfigured === true &&
+      canRegisterProtectedRoutes(options.security)
     ) {
       registerTenantRoutes(options.m01Routes);
     }
@@ -412,7 +429,8 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
       options.m02Routes &&
       m02Readiness?.identityProviderConfigured === true &&
       m02Readiness.activeMembershipResolverConfigured === true &&
-      m02Readiness.authorizationPolicyConfigured === true
+      m02Readiness.authorizationPolicyConfigured === true &&
+      canRegisterProtectedRoutes(options.security)
     ) {
       registerTenantRoutes(options.m02Routes);
     }
@@ -423,7 +441,8 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
       m18Readiness?.identityProviderConfigured === true &&
       m18Readiness.activeMembershipResolverConfigured === true &&
       m18Readiness.authorizationPolicyConfigured === true &&
-      m18Readiness.requiredAuditAdapterConfigured === true
+      m18Readiness.requiredAuditAdapterConfigured === true &&
+      canRegisterProtectedRoutes(options.security)
     ) {
       registerTenantRoutes(options.m18Routes);
     }
@@ -445,6 +464,14 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
   });
 
   return app;
+}
+
+function canRegisterProtectedRoutes(security: ServerSecurityDependencies): boolean {
+  if (process.env.NODE_ENV === "test") return true;
+  return security.allowTestIdentityHeader !== true &&
+    security.identityProvider instanceof OidcIdentityProvider &&
+    security.membershipResolver instanceof DatabaseTenantMembershipResolver &&
+    security.authorization !== denyAllAuthorization;
 }
 
 function isRequestValidationError(error: unknown): boolean {
