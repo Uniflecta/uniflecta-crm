@@ -105,7 +105,8 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
       const live = url.endsWith("/health/live");
       const ready = url.endsWith("/health/ready");
       const m01 = /^\/api\/v1\/(?:contacts|accounts)(?:\/|$)/u.test(url);
-      if (!live && !ready && !m01) {
+      const m02 = /^\/api\/v1\/leads(?:\/|$)/u.test(url);
+      if (!live && !ready && !m01 && !m02) {
         // Do not publish arbitrary internal/plugin routes without explicit
         // public-contract and security review.
         return { schema: { ...schema, hide: true }, url };
@@ -114,7 +115,7 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
       return {
         schema: {
           ...schema,
-          ...(!m01 ? {
+          ...(!m01 && !m02 ? {
             tags: ["health"],
             operationId: live ? "getHealthLive" : "getHealthReady",
           } : {}),
