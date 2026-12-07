@@ -38,7 +38,12 @@ export type AuthorizationAction =
   | "quotes:read"
   | "quotes:manage"
   | "forecasts:read"
-  | "forecasts:manage";
+  | "forecasts:manage"
+  | "administration:configuration.read"
+  | "administration:configuration.write"
+  | "administration:organization.manage"
+  | "administration:governance.act"
+  | "administration:operations.command";
 
 export type M02AuthorizationResourceType =
   | "lead"
@@ -61,6 +66,7 @@ export interface AuthorizationResource {
     | "contact"
     | "account"
     | "relationship"
+    | "administration"
     | M02AuthorizationResourceType;
   readonly recordId?: string;
   readonly fieldName?: string;
@@ -153,5 +159,32 @@ export async function requireM02Authorization(
     policy,
     action,
     createM02AuthorizationResource(actor, objectType, details),
+  );
+}
+
+/**
+ * Creates an M18 authorization resource bound to verified request context.
+ * Request-supplied target IDs and tenant IDs are deliberately not policy facts.
+ */
+export function createM18AuthorizationResource(
+  actor: ActorContext,
+): AuthorizationResource {
+  return Object.freeze({
+    objectType: "administration",
+    tenantId: actor.tenantId,
+  });
+}
+
+/** M09 remains the sole policy authority for protected M18 operations. */
+export async function requireM18Authorization(
+  actor: ActorContext,
+  policy: AuthorizationPolicy,
+  action: Extract<AuthorizationAction, `administration:${string}`>,
+): Promise<void> {
+  await requireAuthorization(
+    actor,
+    policy,
+    action,
+    createM18AuthorizationResource(actor),
   );
 }

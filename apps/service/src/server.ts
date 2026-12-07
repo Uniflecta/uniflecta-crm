@@ -35,6 +35,13 @@ export interface ServerSecurityDependencies {
     readonly activeMembershipResolverConfigured: boolean;
     readonly authorizationPolicyConfigured: boolean;
   };
+  /** Production readiness assertion; M18 routes are absent unless all M09/M15 adapters are ready. */
+  readonly m18Readiness?: {
+    readonly identityProviderConfigured: boolean;
+    readonly activeMembershipResolverConfigured: boolean;
+    readonly authorizationPolicyConfigured: boolean;
+    readonly requiredAuditAdapterConfigured: boolean;
+  };
   readonly allowTestIdentityHeader?: boolean;
 }
 
@@ -43,6 +50,7 @@ export interface ApplicationOptions {
   readonly security: ServerSecurityDependencies;
   readonly tenantRoutes?: FastifyPluginAsync;
   readonly m02Routes?: FastifyPluginAsync;
+  readonly m18Routes?: FastifyPluginAsync;
   readonly logger?: boolean;
 }
 
@@ -237,6 +245,17 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
       m02Readiness.authorizationPolicyConfigured === true
     ) {
       registerTenantRoutes(options.m02Routes);
+    }
+
+    const m18Readiness = options.security.m18Readiness;
+    if (
+      options.m18Routes &&
+      m18Readiness?.identityProviderConfigured === true &&
+      m18Readiness.activeMembershipResolverConfigured === true &&
+      m18Readiness.authorizationPolicyConfigured === true &&
+      m18Readiness.requiredAuditAdapterConfigured === true
+    ) {
+      registerTenantRoutes(options.m18Routes);
     }
 
     api.setNotFoundHandler((request, reply) =>
