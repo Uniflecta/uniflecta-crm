@@ -29,7 +29,7 @@ describeIfDatabase("M04 repository PostgreSQL integration", () => {
     const migrationPool = new Pool({ connectionString: isolatedUrl.toString(), max: 1 });
     try {
       await migrate(drizzle(migrationPool, { schema }), {
-        migrationsFolder: new URL("../../../drizzle/", import.meta.url).pathname,
+        migrationsFolder: new URL("../../../../drizzle/", import.meta.url).pathname,
       });
     } finally {
       await migrationPool.end();

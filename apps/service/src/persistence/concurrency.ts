@@ -51,9 +51,10 @@ export function assertUpdatedExactlyOneRow(rowCount: number): void {
  * messages, SQL, constraint names, or payloads. Retries remain caller-owned.
  */
 export function classifyPostgresWriteError(error: unknown): ConcurrencyError | null {
-  if (!isRecord(error) || typeof error.code !== "string") return null;
+  const postgresError = findPostgresError(error);
+  if (!postgresError || typeof postgresError.code !== "string") return null;
 
-  switch (error.code) {
+  switch (postgresError.code) {
     case "23505":
       return new ConcurrencyError(
         "UNIQUE_CONFLICT",
@@ -80,6 +81,18 @@ export function classifyPostgresWriteError(error: unknown): ConcurrencyError | n
         "The database operation could not be completed.",
       );
   }
+}
+
+function findPostgresError(error: unknown): Record<string, unknown> | null {
+  let current: unknown = error;
+  const visited = new Set<object>();
+
+  while (isRecord(current) && !visited.has(current)) {
+    visited.add(current);
+    if (typeof current.code === "string") return current;
+    current = current.cause;
+  }
+  return null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

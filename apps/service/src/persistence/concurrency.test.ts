@@ -44,6 +44,25 @@ describe("optimistic concurrency helpers", () => {
     expect(classified?.message).not.toContain("private_constraint_name");
   });
 
+  it("classifies wrapped PostgreSQL errors without exposing wrapper details", () => {
+    const classified = classifyPostgresWriteError({
+      message: "ORM wrapper with private SQL",
+      cause: {
+        code: "23505",
+        message: "duplicate key in private_constraint",
+        constraint: "private_constraint",
+      },
+    });
+
+    expect(classified).toMatchObject({
+      name: ConcurrencyError.name,
+      code: "UNIQUE_CONFLICT",
+      retryable: false,
+      message: "The requested change conflicts with an existing record.",
+    });
+    expect(classified?.message).not.toContain("private");
+  });
+
   it("does not reinterpret unknown failures as a known concurrency conflict", () => {
     expect(classifyPostgresWriteError(new Error("unknown"))).toBeNull();
     expect(classifyPostgresWriteError({ code: "ZZ999" })).toMatchObject({
