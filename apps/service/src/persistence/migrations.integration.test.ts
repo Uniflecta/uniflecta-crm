@@ -154,7 +154,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const result = await cleanDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(result.rows[0].count).toBe(19);
+    expect(result.rows[0].count).toBe(20);
 
     const requiredTables = [
       "tenants",
@@ -166,6 +166,9 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "local_credentials",
       "authorization_roles",
       "authorization_permissions",
+      "authorization_permission_sets",
+      "permission_set_permissions",
+      "role_permission_sets",
       "membership_role_assignments",
       "authorization_policies",
       "policy_revisions",
@@ -793,24 +796,62 @@ describeIfDatabase("PostgreSQL migrations", () => {
 
       const roleA = randomUUID();
       const roleB = randomUUID();
+      const permissionSetA = randomUUID();
+      const permissionSetB = randomUUID();
       const permissionId = randomUUID();
       await connection.query(
         "INSERT INTO authorization_roles (id, tenant_id, role_key, name) VALUES ($1, $2, 'sales', 'Sales'), ($3, $4, 'admin', 'Admin')",
         [roleA, tenantA, roleB, tenantB],
       );
       await connection.query(
-        "INSERT INTO authorization_permissions (id, permission_key) VALUES ($1, 'contacts:read')",
+        "INSERT INTO authorization_permission_sets (id, tenant_id, permission_set_key, name) VALUES ($1, $2, 'sales.read', 'Sales read'), ($3, $4, 'other.read', 'Other read')",
+        [permissionSetA, tenantA, permissionSetB, tenantB],
+      );
+      await connection.query(
+        "INSERT INTO authorization_permissions (id, permission_key) VALUES ($1, 'test:contacts-read')",
         [permissionId],
       );
       await connection.query(
-        "INSERT INTO role_permissions (tenant_id, role_id, permission_id) VALUES ($1, $2, $3)",
+        "INSERT INTO role_permissions (tenant_id, role_id, permission_id, scope_type, scope_id) VALUES ($1, $2, $3, 'resource', 'contact-1')",
         [tenantA, roleA, permissionId],
+      );
+      await connection.query(
+        "INSERT INTO permission_set_permissions (tenant_id, permission_set_id, permission_id) VALUES ($1, $2, $3)",
+        [tenantA, permissionSetA, permissionId],
+      );
+      await connection.query(
+        "INSERT INTO role_permission_sets (tenant_id, role_id, permission_set_id) VALUES ($1, $2, $3)",
+        [tenantA, roleA, permissionSetA],
+      );
+      await connection.query(
+        "INSERT INTO permission_set_permissions (tenant_id, permission_set_id, permission_id, scope_type, scope_id) VALUES ($1, $2, $3, 'organization', 'team-1')",
+        [tenantA, permissionSetA, permissionId],
       );
       await expectConstraintError(
         "23503",
         "INSERT INTO role_permissions (tenant_id, role_id, permission_id) VALUES ($1, $2, $3)",
         [tenantA, roleB, permissionId],
       );
+      await expectConstraintError(
+        "23503",
+        "INSERT INTO role_permission_sets (tenant_id, role_id, permission_set_id) VALUES ($1, $2, $3)",
+        [tenantA, roleA, permissionSetB],
+      );
+      await expectConstraintError(
+        "23514",
+        "INSERT INTO role_permissions (tenant_id, role_id, permission_id, scope_type, scope_id) VALUES ($1, $2, $3, 'tenant', 'unexpected')",
+        [tenantA, roleA, permissionId],
+      );
+      const seededReadPermission = await connection.query(
+        "SELECT owner_module, resource_type, action, supported_scopes, is_system FROM authorization_permissions WHERE permission_key = 'contacts:read'",
+      );
+      expect(seededReadPermission.rows[0]).toMatchObject({
+        owner_module: "M01",
+        resource_type: "contact",
+        action: "read",
+        supported_scopes: ["tenant", "organization", "resource"],
+        is_system: true,
+      });
       await connection.query(
         "INSERT INTO membership_role_assignments (tenant_id, membership_id, role_id) VALUES ($1, $2, $3)",
         [tenantA, membershipA, roleA],

@@ -264,6 +264,11 @@ export const authorizationPermissions = pgTable(
     id: uuid("id").defaultRandom().primaryKey(),
     permissionKey: text("permission_key").notNull(),
     description: text("description"),
+    ownerModule: text("owner_module"),
+    resourceType: text("resource_type"),
+    action: text("action"),
+    supportedScopes: text("supported_scopes").array(),
+    isSystem: boolean("is_system").notNull().default(false),
     status: text("status").notNull().default("active"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -271,6 +276,57 @@ export const authorizationPermissions = pgTable(
     uniqueIndex("authorization_permissions_key_uq").on(table.permissionKey),
     check("authorization_permissions_status_ck", sql`${table.status} IN ('active', 'retired')`),
     check("authorization_permissions_key_nonempty_ck", sql`length(trim(${table.permissionKey})) > 0`),
+    check("authorization_permissions_catalog_ck", sql`
+      (${table.ownerModule} IS NULL AND ${table.resourceType} IS NULL AND ${table.action} IS NULL AND ${table.supportedScopes} IS NULL)
+      OR (${table.ownerModule} IS NOT NULL AND ${table.resourceType} IS NOT NULL AND ${table.action} IS NOT NULL AND cardinality(${table.supportedScopes}) > 0)
+    `),
+    check("authorization_permissions_owner_ck", sql`${table.ownerModule} IS NULL OR ${table.ownerModule} IN ('M01', 'M02', 'M04', 'M09', 'M18')`),
+  ],
+);
+
+export const authorizationPermissionSets = pgTable(
+  "authorization_permission_sets",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull().references(() => tenants.id),
+    permissionSetKey: text("permission_set_key").notNull(),
+    name: text("name").notNull(),
+    description: text("description"),
+    isSystem: boolean("is_system").notNull().default(false),
+    status: text("status").notNull().default("active"),
+    version: integer("version").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("authorization_permission_sets_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("authorization_permission_sets_tenant_key_uq").on(table.tenantId, table.permissionSetKey),
+    check("authorization_permission_sets_status_ck", sql`${table.status} IN ('active', 'retired')`),
+    check("authorization_permission_sets_version_positive_ck", sql`${table.version} > 0`),
+    check("authorization_permission_sets_key_nonempty_ck", sql`length(trim(${table.permissionSetKey})) > 0 AND length(trim(${table.name})) > 0`),
+  ],
+);
+
+export const permissionSetPermissions = pgTable(
+  "permission_set_permissions",
+  {
+    tenantId: uuid("tenant_id").notNull(),
+    permissionSetId: uuid("permission_set_id").notNull(),
+    permissionId: uuid("permission_id").notNull().references(() => authorizationPermissions.id),
+    effect: text("effect").notNull().default("allow"),
+    scopeType: text("scope_type").notNull().default("tenant"),
+    scopeId: text("scope_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("permission_set_permissions_pk").on(table.tenantId, table.permissionSetId, table.permissionId, table.scopeType, sql`coalesce(${table.scopeId}, '')`),
+    foreignKey({ name: "permission_set_permissions_set_fk", columns: [table.tenantId, table.permissionSetId], foreignColumns: [authorizationPermissionSets.tenantId, authorizationPermissionSets.id] }),
+    check("permission_set_permissions_effect_ck", sql`${table.effect} IN ('allow', 'deny')`),
+    check("permission_set_permissions_scope_ck", sql`
+      ${table.scopeType} IN ('tenant', 'organization', 'resource')
+      AND ((${table.scopeType} = 'tenant' AND ${table.scopeId} IS NULL)
+        OR (${table.scopeType} IN ('organization', 'resource') AND ${table.scopeId} IS NOT NULL AND length(trim(${table.scopeId})) > 0))
+    `),
   ],
 );
 
@@ -281,12 +337,34 @@ export const rolePermissions = pgTable(
     roleId: uuid("role_id").notNull(),
     permissionId: uuid("permission_id").notNull().references(() => authorizationPermissions.id),
     effect: text("effect").notNull().default("allow"),
+    scopeType: text("scope_type").notNull().default("tenant"),
+    scopeId: text("scope_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    uniqueIndex("role_permissions_pk").on(table.tenantId, table.roleId, table.permissionId),
+    uniqueIndex("role_permissions_pk").on(table.tenantId, table.roleId, table.permissionId, table.scopeType, sql`coalesce(${table.scopeId}, '')`),
     foreignKey({ name: "role_permissions_role_fk", columns: [table.tenantId, table.roleId], foreignColumns: [authorizationRoles.tenantId, authorizationRoles.id] }),
     check("role_permissions_effect_ck", sql`${table.effect} IN ('allow', 'deny')`),
+    check("role_permissions_scope_ck", sql`
+      ${table.scopeType} IN ('tenant', 'organization', 'resource')
+      AND ((${table.scopeType} = 'tenant' AND ${table.scopeId} IS NULL)
+        OR (${table.scopeType} IN ('organization', 'resource') AND ${table.scopeId} IS NOT NULL AND length(trim(${table.scopeId})) > 0))
+    `),
+  ],
+);
+
+export const rolePermissionSets = pgTable(
+  "role_permission_sets",
+  {
+    tenantId: uuid("tenant_id").notNull(),
+    roleId: uuid("role_id").notNull(),
+    permissionSetId: uuid("permission_set_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("role_permission_sets_pk").on(table.tenantId, table.roleId, table.permissionSetId),
+    foreignKey({ name: "role_permission_sets_role_fk", columns: [table.tenantId, table.roleId], foreignColumns: [authorizationRoles.tenantId, authorizationRoles.id] }),
+    foreignKey({ name: "role_permission_sets_set_fk", columns: [table.tenantId, table.permissionSetId], foreignColumns: [authorizationPermissionSets.tenantId, authorizationPermissionSets.id] }),
   ],
 );
 
@@ -817,6 +895,7 @@ export const guestMembershipScopes = pgTable(
   (table) => [
     uniqueIndex("guest_membership_scopes_tenant_id_id_uq").on(table.tenantId, table.id),
     index("guest_membership_scopes_lookup_idx").on(table.tenantId, table.membershipId, table.status, table.effectiveFrom),
+    uniqueIndex("guest_membership_scopes_active_uq").on(table.tenantId, table.membershipId, table.resourceType, table.action).where(sql`${table.status} = 'active'`),
     foreignKey({ name: "guest_membership_scopes_membership_fk", columns: [table.tenantId, table.membershipId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.id] }),
     foreignKey({ name: "guest_membership_scopes_grantor_fk", columns: [table.tenantId, table.createdByActorId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId] }),
     check("guest_membership_scopes_resource_ck", sql`${table.resourceType} ~ '^[a-z][a-z0-9._-]{0,63}$'`),
