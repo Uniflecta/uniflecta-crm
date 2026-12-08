@@ -304,6 +304,23 @@ function validateAttributeMetadata(attribute: PolicyAttributeDefinition): void {
   if (!validSource) throw new PolicyModelError("unsafe_attribute_source");
 }
 
+/** Validate trusted-source metadata and uniqueness independently of any policy condition. */
+export function validatePolicyAttributeCatalog(attributes: readonly unknown[]): readonly PolicyAttributeDefinition[] {
+  if (attributes.length > 500) throw new PolicyModelError("traversal_limit_exceeded");
+  const seen = new Set<string>();
+  const validated: PolicyAttributeDefinition[] = [];
+  for (const candidate of attributes) {
+    if (!Value.Check(PolicyAttributeDefinitionSchema, candidate)) throw new PolicyModelError("invalid_attribute_catalog");
+    const attribute = candidate as PolicyAttributeDefinition;
+    if (seen.has(attribute.key)) throw new PolicyModelError("invalid_attribute_catalog");
+    if (!trustedSources.has(attribute.trustSource)) throw new PolicyModelError("unsafe_attribute_source");
+    validateAttributeMetadata(attribute);
+    seen.add(attribute.key);
+    validated.push(attribute);
+  }
+  return validated;
+}
+
 /** Validate a policy definition against trusted, owner-provided metadata snapshots. */
 export function validatePolicyDefinition(input: {
   readonly definition: unknown;
@@ -315,15 +332,7 @@ export function validatePolicyDefinition(input: {
   const definition = input.definition as PolicyDefinition;
   if (definition.conditions.length > POLICY_MODEL_LIMITS.maxConditions) throw new PolicyModelError("traversal_limit_exceeded");
 
-  const attributeMap = new Map<string, PolicyAttributeDefinition>();
-  for (const attribute of input.attributes) {
-    if (!Value.Check(PolicyAttributeDefinitionSchema, attribute) || attributeMap.has(attribute.key)) {
-      throw new PolicyModelError("invalid_attribute_catalog");
-    }
-    if (!trustedSources.has(attribute.trustSource)) throw new PolicyModelError("unsafe_attribute_source");
-    validateAttributeMetadata(attribute);
-    attributeMap.set(attribute.key, attribute);
-  }
+  const attributeMap = new Map(validatePolicyAttributeCatalog(input.attributes).map((attribute) => [attribute.key, attribute]));
 
   const relatedConditions = definition.conditions.filter((condition) => condition.kind === "related_exists");
   if (relatedConditions.length && (!input.relationshipCatalog || input.relationshipCatalog.tenantId !== definition.tenantId)) {
