@@ -148,6 +148,13 @@
       "when": 1796810400000,
       "tag": "0020_secure_role_administration",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796814000000,
+      "tag": "0021_m09_row_sharing",
+      "breakpoints": true
     }
   ]
 }

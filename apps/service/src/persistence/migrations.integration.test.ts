@@ -122,7 +122,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     await upgradeDatabasePool.query("INSERT INTO teams (id, tenant_id, name) VALUES ($1, $2, 'Legacy team')", [legacyTeamId, legacyTenantId]);
     await upgradeDatabasePool.query("INSERT INTO business_units (id, tenant_id, name) VALUES ($1, $2, 'Legacy business unit')", [legacyBusinessUnitId, legacyTenantId]);
     await applyMigrations(upgradeDatabasePool, 14, 17);
-    await applyMigrations(upgradeDatabasePool, 17, 21);
+    await applyMigrations(upgradeDatabasePool, 17, 22);
     // Existing organization rows and CRM references remain valid; hierarchy
     // fields are additive and the legacy territory is preserved as retired.
     expect((await upgradeDatabasePool.query("SELECT status FROM territories WHERE id = $1 AND tenant_id = $2", [legacyTerritoryId, legacyAccountTenantId])).rows[0]?.status).toBe("retired");
@@ -154,7 +154,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const result = await cleanDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(result.rows[0].count).toBe(21);
+    expect(result.rows[0].count).toBe(22);
 
     const requiredTables = [
       "tenants",
@@ -251,7 +251,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const migrations = await upgradeDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(migrations.rows[0].count).toBe(21);
+    expect(migrations.rows[0].count).toBe(22);
   });
 
   it("enforces tenant-safe, acyclic organization hierarchies and effective periods", async () => {
@@ -312,6 +312,37 @@ describeIfDatabase("PostgreSQL migrations", () => {
     }
     expect(concurrentResults.filter((result) => result.status === "fulfilled")).toHaveLength(1);
     expect(concurrentResults.filter((result) => result.status === "rejected")).toHaveLength(1);
+  });
+
+  it("enforces exact, bounded, tenant-safe sharing grants with immutable delegation attribution", async () => {
+    const tenantId = randomUUID();
+    const otherTenantId = randomUUID();
+    const grantorActorId = randomUUID();
+    const recipientActorId = randomUUID();
+    const performerActorId = randomUUID();
+    const grantorMembershipId = randomUUID();
+    const recipientMembershipId = randomUUID();
+    const performerMembershipId = randomUUID();
+    await cleanDatabasePool.query("INSERT INTO tenants (id, name) VALUES ($1, 'Grant tenant'), ($2, 'Other grant tenant')", [tenantId, otherTenantId]);
+    await cleanDatabasePool.query("INSERT INTO actors (id, subject_id) VALUES ($1, $2), ($3, $4), ($5, $6)", [grantorActorId, `grantor-${grantorActorId}`, recipientActorId, `recipient-${recipientActorId}`, performerActorId, `performer-${performerActorId}`]);
+    await cleanDatabasePool.query("INSERT INTO tenant_memberships (id, tenant_id, actor_id, status, effective_from) VALUES ($1, $2, $3, 'active', '2025-01-01Z'), ($4, $2, $5, 'active', '2025-01-01Z'), ($6, $2, $7, 'active', '2025-01-01Z')", [grantorMembershipId, tenantId, grantorActorId, recipientMembershipId, recipientActorId, performerMembershipId, performerActorId]);
+    const insertGrant = (overrides: { resourceId?: string | null; effectiveUntil?: string | null; grantedBy?: string | null; performer?: string | null; tenant?: string } = {}) =>
+      cleanDatabasePool.query("INSERT INTO access_grants (tenant_id, membership_id, resource_type, resource_id, action, effective_from, effective_until, granted_by_actor_id, performed_by_actor_id) VALUES ($1, $2, 'contact', $3, 'contacts:read', '2026-12-08T12:00:00Z', $4, $5, $6)",
+        [overrides.tenant ?? tenantId, recipientMembershipId, overrides.resourceId === undefined ? "contact-1" : overrides.resourceId, overrides.effectiveUntil === undefined ? "2026-12-09T12:00:00Z" : overrides.effectiveUntil, overrides.grantedBy === undefined ? grantorActorId : overrides.grantedBy, overrides.performer === undefined ? grantorActorId : overrides.performer]);
+    await expect(insertGrant({ resourceId: null })).rejects.toMatchObject({ code: "23514" });
+    await expect(insertGrant({ effectiveUntil: null })).rejects.toMatchObject({ code: "23514" });
+    await expect(insertGrant({ effectiveUntil: "2027-04-01T00:00:00Z" })).rejects.toMatchObject({ code: "23514" });
+    await expect(insertGrant({ tenant: otherTenantId })).rejects.toMatchObject({ code: "23503" });
+    await expect(insertGrant({ performer: performerActorId })).rejects.toMatchObject({ code: "23514" });
+    const roleDelegationId = randomUUID();
+    await cleanDatabasePool.query("INSERT INTO role_administration_delegations (id, tenant_id, delegator_actor_id, delegate_membership_id, scope_type, capabilities, effective_from, effective_until) VALUES ($1, $2, $3, $4, 'tenant', ARRAY['access_grant.create', 'access_grant.revoke'], '2026-12-08T11:00:00Z', '2026-12-10T12:00:00Z')", [roleDelegationId, tenantId, grantorActorId, recipientMembershipId]);
+    const delegatedGrantId = randomUUID();
+    await cleanDatabasePool.query("INSERT INTO access_grants (id, tenant_id, membership_id, resource_type, resource_id, action, effective_from, effective_until, granted_by_actor_id, performed_by_actor_id, delegation_id) VALUES ($1, $2, $3, 'contact', 'contact-2', 'contacts:read', '2026-12-08T12:00:00Z', '2026-12-09T12:00:00Z', $4, $5, $6)", [delegatedGrantId, tenantId, recipientMembershipId, grantorActorId, recipientActorId, roleDelegationId]);
+    await expect(cleanDatabasePool.query("UPDATE access_grants SET granted_by_actor_id = $1 WHERE id = $2", [recipientActorId, delegatedGrantId])).rejects.toMatchObject({ code: "23514" });
+    await expect(cleanDatabasePool.query("UPDATE access_grants SET resource_id = 'rewritten' WHERE id = $1", [delegatedGrantId])).rejects.toMatchObject({ code: "23514" });
+    await cleanDatabasePool.query("UPDATE access_grants SET status = 'revoked', effective_until = now(), version = version + 1 WHERE id = $1", [delegatedGrantId]);
+    await expect(cleanDatabasePool.query("UPDATE access_grants SET status = 'active' WHERE id = $1", [delegatedGrantId])).rejects.toMatchObject({ code: "23514" });
+    await expect(cleanDatabasePool.query("INSERT INTO access_grants (tenant_id, membership_id, resource_type, resource_id, action, effective_from, effective_until, granted_by_actor_id, performed_by_actor_id, delegation_id) VALUES ($1, $2, 'contact', 'cross', 'contacts:read', now(), now() + interval '1 day', $3, $4, $5)", [tenantId, recipientMembershipId, grantorActorId, performerActorId, randomUUID()])).rejects.toMatchObject({ code: "23503" });
   });
 
   it("resolves only the selected active, effective tenant membership for a verified identity", async () => {

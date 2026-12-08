@@ -73,6 +73,18 @@ export interface GuestPolicyScope {
   readonly effectiveUntil: string | null;
 }
 
+/** A server-loaded, tenant-pinned exact-record grant. Grant authority is checked when mutations are committed. */
+export interface TimedAccessGrant {
+  readonly tenantId: string;
+  readonly membershipId: string;
+  readonly resourceType: string;
+  readonly resourceId: string;
+  readonly action: string;
+  readonly status: "active" | "revoked" | "expired";
+  readonly effectiveFrom: string;
+  readonly effectiveUntil: string | null;
+}
+
 export interface RelatedResourceResolution {
   readonly exists: boolean;
   readonly nodesVisited: number;
@@ -105,6 +117,8 @@ export interface EvaluatePolicyInput {
   readonly permissions: readonly TimedEffectivePermission[];
   /** Exact, separately-authorized M09-14 guest scopes; required for guest access. */
   readonly guestScopes?: readonly GuestPolicyScope[];
+  /** Authoritative database grants; never supplied from request data. */
+  readonly accessGrants?: readonly TimedAccessGrant[];
   readonly policySnapshot: EffectivePolicySnapshot;
   readonly attributeSnapshot: PolicyAttributeSnapshot;
   readonly attributes?: readonly PolicyAttributeDefinition[];
@@ -341,6 +355,19 @@ async function evaluateConditions(input: {
       continue;
     }
 
+    if (condition.kind === "attribute_compare") {
+      const left = resolveConditionValue(condition.leftAttribute, input.values, input.catalog);
+      const right = resolveConditionValue(condition.rightAttribute, input.values, input.catalog);
+      if (left === missing || left === null || right === missing || right === null) return false;
+      if (condition.operator === "overlaps") {
+        if (!Array.isArray(left) || !Array.isArray(right)) throw new EvaluationFailure("attribute_unavailable");
+        if (!left.some((value) => right.includes(value))) return false;
+      } else if (!compare(left, condition.operator, right)) {
+        return false;
+      }
+      continue;
+    }
+
     const value = resolveConditionValue(condition.attribute, input.values, input.catalog);
     if (condition.kind === "presence") {
       const matched = condition.test === "is_null" ? value === null : value === missing;
@@ -417,6 +444,27 @@ function hasPermission(input: {
   };
 }
 
+function hasAccessGrant(input: {
+  readonly grants: readonly TimedAccessGrant[];
+  readonly request: PermissionEvaluationRequest;
+  readonly evaluatedAt: number;
+}): boolean {
+  return input.grants.some((grant) => {
+    if (grant.tenantId !== input.request.actor.tenantId) throw new EvaluationFailure("invalid_policy_state");
+    const start = parseInstant(grant.effectiveFrom);
+    const end = grant.effectiveUntil === null ? Number.POSITIVE_INFINITY : parseInstant(grant.effectiveUntil);
+    if (start === undefined || end === undefined || start >= end ||
+      !["active", "revoked", "expired"].includes(grant.status)) {
+      throw new EvaluationFailure("invalid_policy_state");
+    }
+    return grant.status === "active" &&
+      grant.membershipId === input.request.actor.membershipId &&
+      grant.resourceType === input.request.resource.resourceType &&
+      grant.resourceId === input.request.resource.resourceId && grant.action === input.request.action &&
+      start <= input.evaluatedAt && input.evaluatedAt < end;
+  });
+}
+
 /**
  * Evaluate a validated policy/role snapshot. Precedence is fail-closed state checks,
  * explicit deny, explicit policy allow or RBAC allow, then default deny. Explicit
@@ -444,7 +492,8 @@ export async function evaluatePolicy(input: EvaluatePolicyInput): Promise<Policy
     }
     if (input.policySnapshot.status === "unavailable") return result("dependency_unavailable", { policyVersion: input.policySnapshot.version, membershipVersion: request.actor.membershipVersion });
     if (input.policySnapshot.status === "missing") return result("invalid_policy_state", { policyVersion: input.policySnapshot.version, membershipVersion: request.actor.membershipVersion });
-    if (input.permissions.length > POLICY_EVALUATOR_LIMITS.maxPermissions || input.policySnapshot.policies.length > POLICY_EVALUATOR_LIMITS.maxPolicies) {
+    if (input.permissions.length > POLICY_EVALUATOR_LIMITS.maxPermissions || input.policySnapshot.policies.length > POLICY_EVALUATOR_LIMITS.maxPolicies ||
+      (input.accessGrants?.length ?? 0) > POLICY_EVALUATOR_LIMITS.maxPermissions) {
       return result("evaluation_limit_exceeded", { policyVersion: input.policySnapshot.version, membershipVersion: request.actor.membershipVersion });
     }
     if (input.attributes && input.attributes.length > POLICY_EVALUATOR_LIMITS.maxAttributes ||
@@ -471,6 +520,7 @@ export async function evaluatePolicy(input: EvaluatePolicyInput): Promise<Policy
     const catalog = new Map<string, PolicyAttributeDefinition>(definitions.map((attribute) => [attribute.key, attribute]));
     const values = makeAttributeValues({ request, snapshot: input.attributeSnapshot, evaluatedAt: input.evaluatedAt, catalog, startedAt });
     const permission = hasPermission({ request, permissions: input.permissions, values, evaluatedAt });
+    const grantAllows = hasAccessGrant({ grants: input.accessGrants ?? [], request, evaluatedAt });
     const guestScopeAllows = request.actor.membershipType !== "guest" || (input.guestScopes ?? []).some((scope) => {
       const start = parseInstant(scope.effectiveFrom);
       const end = scope.effectiveUntil === null ? Number.POSITIVE_INFINITY : parseInstant(scope.effectiveUntil);
@@ -518,7 +568,7 @@ export async function evaluatePolicy(input: EvaluatePolicyInput): Promise<Policy
     }
 
     if (permission.deny) return result("explicit_deny", { policyVersion: input.policySnapshot.version, membershipVersion: request.actor.membershipVersion });
-    if (guestScopeAllows && (permission.allow || policyAllow || request.actor.membershipType === "guest")) {
+    if (guestScopeAllows && (permission.allow || grantAllows || policyAllow || request.actor.membershipType === "guest")) {
       return result("allowed", { policyVersion: input.policySnapshot.version, membershipVersion: request.actor.membershipVersion });
     }
     return result("default_deny", { policyVersion: input.policySnapshot.version, membershipVersion: request.actor.membershipVersion });

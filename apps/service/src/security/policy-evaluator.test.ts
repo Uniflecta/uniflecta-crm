@@ -110,6 +110,33 @@ describe("M09 central policy evaluator", () => {
       .resolves.toMatchObject({ effect: "deny", reason: "default_deny" });
   });
 
+  it("supports owner, team-sharing, and organization-hierarchy facts from trusted snapshots", async () => {
+    const ownerPolicy = policy();
+    const teamPolicy = policy({ policyId: "team-visibility", conditions: [{ kind: "attribute_compare", leftAttribute: "subject.teamIds", operator: "overlaps", rightAttribute: "resource.teamIds" }] });
+    const hierarchyPolicy = policy({ policyId: "hierarchy-visibility", conditions: [{ kind: "attribute_compare", leftAttribute: "subject.organizationIds", operator: "overlaps", rightAttribute: "resource.organizationIds" }] });
+    const snapshot = (definition: unknown) => ({ tenantId, version: 7, status: "available" as const, policies: [{ definition }] });
+    await expect(evaluatePolicy(fixture({ policySnapshot: snapshot(ownerPolicy), attributeSnapshot: { tenantId, capturedAt: now, values: { "resource.ownerId": actorId } } })) )
+      .resolves.toMatchObject({ effect: "allow", reason: "allowed" });
+    await expect(evaluatePolicy(fixture({ policySnapshot: snapshot(teamPolicy), attributeSnapshot: { tenantId, capturedAt: now, values: { "subject.teamIds": ["team-a"], "resource.teamIds": ["team-b", "team-a"] } } })) )
+      .resolves.toMatchObject({ effect: "allow", reason: "allowed" });
+    await expect(evaluatePolicy(fixture({ policySnapshot: snapshot(hierarchyPolicy), attributeSnapshot: { tenantId, capturedAt: now, values: { "subject.organizationIds": ["division-a"], "resource.organizationIds": ["division-a", "team-parent"] } } })) )
+      .resolves.toMatchObject({ effect: "allow", reason: "allowed" });
+    await expect(evaluatePolicy(fixture({ policySnapshot: snapshot(teamPolicy), attributeSnapshot: { tenantId, capturedAt: now, values: { "subject.teamIds": ["team-a"], "resource.teamIds": ["team-b"] } } })) )
+      .resolves.toMatchObject({ effect: "deny", reason: "default_deny" });
+  });
+
+  it("applies only current exact-resource grants and never lets them bypass explicit denies", async () => {
+    const grant = { tenantId, membershipId, resourceType: "contact", resourceId: "contact-1", action: "contacts:read", status: "active" as const, effectiveFrom: now, effectiveUntil: "2026-12-09T12:00:00.000Z" };
+    await expect(evaluatePolicy(fixture({ accessGrants: [grant] }))).resolves.toMatchObject({ effect: "allow", reason: "allowed" });
+    await expect(evaluatePolicy(fixture({ accessGrants: [{ ...grant, effectiveUntil: now }] }))).resolves.toMatchObject({ effect: "deny", reason: "invalid_policy_state" });
+    await expect(evaluatePolicy(fixture({ accessGrants: [{ ...grant, status: "revoked" }] }))).resolves.toMatchObject({ effect: "deny", reason: "default_deny" });
+    await expect(evaluatePolicy(fixture({ accessGrants: [{ ...grant, resourceId: "other-record" }] }))).resolves.toMatchObject({ effect: "deny", reason: "default_deny" });
+    await expect(evaluatePolicy(fixture({ accessGrants: [{ ...grant, tenantId: "40000000-0000-4000-8000-000000000004" }] }))).resolves.toMatchObject({ effect: "deny", reason: "invalid_policy_state" });
+    await expect(evaluatePolicy(fixture({ accessGrants: [{ ...grant, membershipId: "40000000-0000-4000-8000-000000000004" }], permissions: [denyRead] })))
+      .resolves.toMatchObject({ effect: "deny", reason: "explicit_deny" });
+    await expect(evaluatePolicy(fixture({ accessGrants: [grant], permissions: [denyRead] }))).resolves.toMatchObject({ effect: "deny", reason: "explicit_deny" });
+  });
+
   it("uses typed null/missing semantics and never trusts request resource attributes", async () => {
     const missingPolicy = policy({ conditions: [{ kind: "presence", attribute: "subject.assurance", test: "is_missing" }] });
     const input = fixture({

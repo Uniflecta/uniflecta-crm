@@ -110,6 +110,17 @@ export const PolicyNullConditionSchema = Type.Object(
   noAdditionalProperties,
 );
 
+/** Compares two catalogued trusted facts, for example subject teamIds overlapping resource teamIds. */
+export const PolicyAttributeComparisonConditionSchema = Type.Object(
+  {
+    kind: Type.Literal("attribute_compare"),
+    leftAttribute: Type.String({ pattern: "^[a-z][a-zA-Z0-9_.-]{0,127}$" }),
+    operator: Type.Union([Type.Literal("eq"), Type.Literal("ne"), Type.Literal("overlaps")]),
+    rightAttribute: Type.String({ pattern: "^[a-z][a-zA-Z0-9_.-]{0,127}$" }),
+  },
+  noAdditionalProperties,
+);
+
 export const PolicyRelationshipPathSchema = Type.Object(
   {
     relationKey: identifier,
@@ -132,6 +143,7 @@ export const PolicyRelatedExistsConditionSchema = Type.Object(
 export const PolicyConditionSchema = Type.Union([
   PolicyComparisonConditionSchema,
   PolicyNullConditionSchema,
+  PolicyAttributeComparisonConditionSchema,
   PolicyRelatedExistsConditionSchema,
 ]);
 export type PolicyCondition = Static<typeof PolicyConditionSchema>;
@@ -349,6 +361,18 @@ export function validatePolicyDefinition(input: {
   }
 
   for (const condition of definition.conditions) {
+    if (condition.kind === "attribute_compare") {
+      const left = attributeMap.get(condition.leftAttribute);
+      const right = attributeMap.get(condition.rightAttribute);
+      if (!left || !right) throw new PolicyModelError("unknown_attribute");
+      const compatible = condition.operator === "overlaps"
+        ? left.valueType.endsWith("[]") && left.valueType === right.valueType
+        : left.valueType === right.valueType && !left.valueType.endsWith("[]");
+      if (!compatible || !left.allowedOperators.includes(condition.operator) || !right.allowedOperators.includes(condition.operator)) {
+        throw new PolicyModelError("unsupported_operator");
+      }
+      continue;
+    }
     if (condition.kind === "presence") {
       const attribute = attributeMap.get(condition.attribute);
       if (!attribute) throw new PolicyModelError("unknown_attribute");
@@ -396,16 +420,20 @@ export function validatePolicyDefinition(input: {
   }
 
   for (const condition of definition.conditions) {
-    const key = condition.kind === "related_exists" ? condition.targetAttribute : condition.attribute;
-    if (!key.startsWith("resource.field.")) continue;
-    if (!input.fieldCatalog || !definition.fieldSchemaRevision) throw new PolicyModelError("stale_revision");
-    const objectType = condition.kind === "related_exists" ? condition.targetObjectType : definition.resourceType;
-    const fieldKey = key.slice("resource.field.".length);
-    const field = input.fieldCatalog.fields.find((candidate) => candidate.objectType === objectType && candidate.key === fieldKey);
-    const attribute = attributeMap.get(key);
-    if (!field || !attribute) throw new PolicyModelError("unknown_attribute");
-    if (field.schemaRevision !== definition.fieldSchemaRevision || field.valueType !== attribute.valueType || field.privacy !== attribute.privacy) {
-      throw new PolicyModelError("stale_revision");
+    const keys = condition.kind === "attribute_compare"
+      ? [condition.leftAttribute, condition.rightAttribute]
+      : [condition.kind === "related_exists" ? condition.targetAttribute : condition.attribute];
+    for (const key of keys) {
+      if (!key.startsWith("resource.field.")) continue;
+      if (!input.fieldCatalog || !definition.fieldSchemaRevision) throw new PolicyModelError("stale_revision");
+      const objectType = condition.kind === "related_exists" ? condition.targetObjectType : definition.resourceType;
+      const fieldKey = key.slice("resource.field.".length);
+      const field = input.fieldCatalog.fields.find((candidate) => candidate.objectType === objectType && candidate.key === fieldKey);
+      const attribute = attributeMap.get(key);
+      if (!field || !attribute) throw new PolicyModelError("unknown_attribute");
+      if (field.schemaRevision !== definition.fieldSchemaRevision || field.valueType !== attribute.valueType || field.privacy !== attribute.privacy) {
+        throw new PolicyModelError("stale_revision");
+      }
     }
   }
 
@@ -419,10 +447,13 @@ export const M09_POLICY_ATTRIBUTE_CATALOG: readonly PolicyAttributeDefinition[] 
   { key: "subject.membershipType", category: "subject", valueType: "string", owner: "M09", trustSource: "m09_membership_or_organization", tenantScope: "verified_tenant", freshness: "authoritative_request_read", privacy: "internal", nullSemantics: "never_null", allowedOperators: ["eq", "ne", "in", "not_in"] },
   { key: "subject.membership.effectiveFrom", category: "subject", valueType: "string", owner: "M09", trustSource: "m09_membership_or_organization", tenantScope: "verified_tenant", freshness: "authoritative_request_read", privacy: "confidential", nullSemantics: "never_null", allowedOperators: ["eq", "gt", "gte", "lt", "lte"] },
   { key: "subject.membership.effectiveUntil", category: "subject", valueType: "string", owner: "M09", trustSource: "m09_membership_or_organization", tenantScope: "verified_tenant", freshness: "authoritative_request_read", privacy: "confidential", nullSemantics: "nullable", allowedOperators: ["eq", "gt", "gte", "lt", "lte", "is_null"] },
-  { key: "subject.organizationIds", category: "subject", valueType: "string[]", owner: "M09", trustSource: "m09_membership_or_organization", tenantScope: "verified_tenant", freshness: "authoritative_request_read", privacy: "confidential", nullSemantics: "never_null", allowedOperators: ["in", "not_in"] },
+  { key: "subject.organizationIds", category: "subject", valueType: "string[]", owner: "M09", trustSource: "m09_membership_or_organization", tenantScope: "verified_tenant", freshness: "authoritative_request_read", privacy: "confidential", nullSemantics: "never_null", allowedOperators: ["in", "not_in", "overlaps"] },
+  { key: "subject.teamIds", category: "subject", valueType: "string[]", owner: "M09", trustSource: "m09_membership_or_organization", tenantScope: "verified_tenant", freshness: "authoritative_request_read", privacy: "confidential", nullSemantics: "never_null", allowedOperators: ["in", "not_in", "overlaps"] },
   { key: "subject.assurance", category: "subject", valueType: "string", owner: "M09", trustSource: "verified_identity", tenantScope: "verified_tenant", freshness: "authoritative_request_read", privacy: "restricted", nullSemantics: "nullable_and_missing", allowedOperators: ["eq", "ne", "in", "not_in", "is_null", "is_missing"] },
   { key: "resource.tenantId", category: "resource", valueType: "string", owner: "M01", trustSource: "owner_authorized_resource_projection", tenantScope: "tenant_scoped_owner_projection", freshness: "owner_projection_versioned", privacy: "internal", nullSemantics: "never_null", allowedOperators: ["eq", "ne"] },
   { key: "resource.ownerId", category: "resource", valueType: "string", owner: "M01", trustSource: "owner_authorized_resource_projection", tenantScope: "tenant_scoped_owner_projection", freshness: "owner_projection_versioned", privacy: "confidential", nullSemantics: "nullable_and_missing", allowedOperators: ["eq", "ne", "in", "not_in", "is_null", "is_missing"] },
+  { key: "resource.teamIds", category: "resource", valueType: "string[]", owner: "M01", trustSource: "owner_authorized_resource_projection", tenantScope: "tenant_scoped_owner_projection", freshness: "owner_projection_versioned", privacy: "confidential", nullSemantics: "nullable_and_missing", allowedOperators: ["in", "not_in", "is_null", "is_missing", "overlaps"] },
+  { key: "resource.organizationIds", category: "resource", valueType: "string[]", owner: "M01", trustSource: "owner_authorized_resource_projection", tenantScope: "tenant_scoped_owner_projection", freshness: "owner_projection_versioned", privacy: "confidential", nullSemantics: "nullable_and_missing", allowedOperators: ["in", "not_in", "is_null", "is_missing", "overlaps"] },
   { key: "resource.createdAt", category: "resource", valueType: "string", owner: "M01", trustSource: "owner_authorized_resource_projection", tenantScope: "tenant_scoped_owner_projection", freshness: "owner_projection_versioned", privacy: "internal", nullSemantics: "never_null", allowedOperators: ["eq", "ne", "gt", "gte", "lt", "lte"] },
   { key: "environment.evaluatedAt", category: "environment", valueType: "string", owner: "M19", trustSource: "server_evaluation_context", tenantScope: "server_only", freshness: "evaluation_snapshot", privacy: "internal", nullSemantics: "never_null", allowedOperators: ["eq", "gt", "gte", "lt", "lte"] },
   { key: "action.name", category: "action", valueType: "string", owner: "M09", trustSource: "m09_policy_operation", tenantScope: "verified_tenant", freshness: "authoritative_request_read", privacy: "internal", nullSemantics: "never_null", allowedOperators: ["eq", "in"] },

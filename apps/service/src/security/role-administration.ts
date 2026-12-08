@@ -21,7 +21,7 @@ import type { OperationContext } from "./operation-context.js";
 import type { ActorContext } from "./identity-types.js";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const DELEGATION_CAPABILITIES = ["role.assign", "role.revoke", "delegation.create", "delegation.revoke"] as const;
+const DELEGATION_CAPABILITIES = ["role.assign", "role.revoke", "delegation.create", "delegation.revoke", "access_grant.create", "access_grant.revoke"] as const;
 const MAX_DELEGATION_MS = 90 * 24 * 60 * 60 * 1000;
 export type RoleAdministrationCapability = typeof DELEGATION_CAPABILITIES[number];
 export type RoleAdministrationScope = { readonly kind: "tenant" } | { readonly kind: "team" | "business_unit" | "department" | "territory"; readonly id: string };
