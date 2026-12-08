@@ -1,7 +1,7 @@
 import { Type } from "@fastify/type-provider-typebox";
 import { describe, expect, it, vi } from "vitest";
 import type { ServiceTransaction } from "../../persistence/database.js";
-import { createOperationContext } from "../../security/operation-context.js";
+import { createDelegatedOperationContext, createOperationContext } from "../../security/operation-context.js";
 import {
   AuditAppendService,
   AuditCaptureError,
@@ -96,5 +96,16 @@ describe("AuditAppendService", () => {
     expect(error).toMatchObject({ code: "AUDIT_CAPTURE_UNAVAILABLE" });
     expect(String(error)).not.toContain("database detail");
     expect(String(error)).not.toContain("secret sentinel");
+  });
+
+  it("preserves acting actor and original delegator in delegated audit attribution", async () => {
+    const tx = transactionMock();
+    await makeService().append(tx.transaction, createDelegatedOperationContext(context, "00000000-0000-4000-8000-000000000005", "00000000-0000-4000-8000-000000000006"), draft);
+    expect(tx.values).toHaveBeenCalledWith(expect.objectContaining({
+      actorId,
+      executionKind: "delegated",
+      executionId: "00000000-0000-4000-8000-000000000006",
+      delegatedByActorId: "00000000-0000-4000-8000-000000000005",
+    }));
   });
 });

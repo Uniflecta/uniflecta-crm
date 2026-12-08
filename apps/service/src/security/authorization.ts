@@ -42,6 +42,8 @@ export type AuthorizationAction =
   | "administration:configuration.read"
   | "administration:configuration.write"
   | "administration:organization.manage"
+  | "administration:role.manage"
+  | "administration:permission.manage"
   | "administration:governance.act"
   | "administration:operations.command";
 

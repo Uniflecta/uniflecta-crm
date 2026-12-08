@@ -122,7 +122,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     await upgradeDatabasePool.query("INSERT INTO teams (id, tenant_id, name) VALUES ($1, $2, 'Legacy team')", [legacyTeamId, legacyTenantId]);
     await upgradeDatabasePool.query("INSERT INTO business_units (id, tenant_id, name) VALUES ($1, $2, 'Legacy business unit')", [legacyBusinessUnitId, legacyTenantId]);
     await applyMigrations(upgradeDatabasePool, 14, 17);
-    await applyMigrations(upgradeDatabasePool, 17, 19);
+    await applyMigrations(upgradeDatabasePool, 17, 21);
     // Existing organization rows and CRM references remain valid; hierarchy
     // fields are additive and the legacy territory is preserved as retired.
     expect((await upgradeDatabasePool.query("SELECT status FROM territories WHERE id = $1 AND tenant_id = $2", [legacyTerritoryId, legacyAccountTenantId])).rows[0]?.status).toBe("retired");
@@ -154,7 +154,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const result = await cleanDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(result.rows[0].count).toBe(20);
+    expect(result.rows[0].count).toBe(21);
 
     const requiredTables = [
       "tenants",
@@ -170,6 +170,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
       "permission_set_permissions",
       "role_permission_sets",
       "membership_role_assignments",
+      "role_administration_delegations",
       "authorization_policies",
       "policy_revisions",
       "access_grants",
@@ -250,7 +251,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const migrations = await upgradeDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(migrations.rows[0].count).toBe(19);
+    expect(migrations.rows[0].count).toBe(21);
   });
 
   it("enforces tenant-safe, acyclic organization hierarchies and effective periods", async () => {
@@ -690,16 +691,21 @@ describeIfDatabase("PostgreSQL migrations", () => {
         [tenantA, tenantB],
       );
       await connection.query(
-        "INSERT INTO actors (id, subject_id) VALUES ($1, 'actor A'), ($2, 'actor B')",
-        [actorA, actorB],
+        "INSERT INTO actors (id, subject_id) VALUES ($1, 'actor A'), ($2, 'actor B'), ($3, 'actor C')",
+        [actorA, actorB, randomUUID()],
       );
+      const delegateActor = (await connection.query("SELECT id FROM actors WHERE subject_id = 'actor C'")).rows[0].id as string;
       await connection.query(
-        "INSERT INTO tenant_memberships (tenant_id, actor_id) VALUES ($1, $2), ($3, $4)",
-        [tenantA, actorA, tenantB, actorB],
+        "INSERT INTO tenant_memberships (tenant_id, actor_id) VALUES ($1, $2), ($1, $4), ($3, $5)",
+        [tenantA, actorA, tenantB, delegateActor, actorB],
       );
       const membershipA = (await connection.query(
         "SELECT id FROM tenant_memberships WHERE tenant_id = $1 AND actor_id = $2",
         [tenantA, actorA],
+      )).rows[0].id as string;
+      const membershipB = (await connection.query(
+        "SELECT id FROM tenant_memberships WHERE tenant_id = $1 AND actor_id = $2",
+        [tenantA, delegateActor],
       )).rows[0].id as string;
       await connection.query(
         "INSERT INTO contacts (id, tenant_id, given_name) VALUES ($1, $2, 'A'), ($3, $4, 'B')",
@@ -856,10 +862,47 @@ describeIfDatabase("PostgreSQL migrations", () => {
         "INSERT INTO membership_role_assignments (tenant_id, membership_id, role_id) VALUES ($1, $2, $3)",
         [tenantA, membershipA, roleA],
       );
+      const scopedTeamId = randomUUID();
+      await connection.query("INSERT INTO teams (id, tenant_id, name) VALUES ($1, $2, 'Scoped team')", [scopedTeamId, tenantA]);
+      await connection.query(
+        "INSERT INTO membership_organization_assignments (tenant_id, membership_id, organization_kind, organization_id, effective_from, created_by_actor_id) VALUES ($1, $2, 'team', $3, now(), $4)",
+        [tenantA, membershipA, scopedTeamId, actorA],
+      );
+      await connection.query(
+        "INSERT INTO membership_role_assignments (tenant_id, membership_id, role_id, scope_type, scope_id, effective_from, effective_until) VALUES ($1, $2, $3, 'team', $4, now() + interval '1 second', now() + interval '30 days')",
+        [tenantA, membershipA, roleA, scopedTeamId],
+      );
       await expectConstraintError(
-        "23503",
+        "23514",
+        "INSERT INTO membership_role_assignments (tenant_id, membership_id, role_id, scope_type, scope_id) VALUES ($1, $2, $3, 'tenant', 'not-null')",
+        [tenantA, membershipA, roleA],
+      );
+      await connection.query(
+        "INSERT INTO role_administration_delegations (tenant_id, delegator_actor_id, delegate_membership_id, scope_type, capabilities, effective_from, effective_until) VALUES ($1, $2, $3, 'tenant', ARRAY['role.assign'], now(), now() + interval '30 days')",
+        [tenantA, actorA, membershipB],
+      );
+      await expectConstraintError(
+        "23514",
+        "INSERT INTO role_administration_delegations (tenant_id, delegator_actor_id, delegate_membership_id, scope_type, capabilities, effective_from, effective_until) VALUES ($1, $2, $3, 'tenant', ARRAY['role.assign'], now(), now() + interval '91 days')",
+        [tenantA, actorA, membershipB],
+      );
+      await connection.query(
+        "INSERT INTO membership_organization_assignments (tenant_id, membership_id, organization_kind, organization_id, effective_from, created_by_actor_id) VALUES ($1, $2, 'team', $3, now(), $4)",
+        [tenantA, membershipB, scopedTeamId, actorA],
+      );
+      await connection.query(
+        "INSERT INTO role_administration_delegations (tenant_id, delegator_actor_id, delegate_membership_id, scope_type, scope_id, capabilities, effective_from, effective_until) VALUES ($1, $2, $3, 'team', $4, ARRAY['role.assign'], now(), now() + interval '30 days')",
+        [tenantA, actorA, membershipB, scopedTeamId],
+      );
+      await expectConstraintError(
+        "23514",
         "INSERT INTO membership_role_assignments (tenant_id, membership_id, role_id) VALUES ($1, $2, $3)",
         [tenantA, membershipA, roleB],
+      );
+      await expectConstraintError(
+        "23514",
+        "INSERT INTO membership_role_assignments (tenant_id, membership_id, role_id, scope_type, scope_id) VALUES ($1, $2, $3, 'team', $4)",
+        [tenantA, membershipB, roleA, randomUUID()],
       );
       await expectConstraintError(
         "23514",
