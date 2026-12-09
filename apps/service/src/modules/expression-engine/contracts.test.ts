@@ -46,7 +46,11 @@ describe("M08 internal domain contract v1", () => {
       limits,
       payload: {
         definition: expressionRevision,
-        context: { projectionVersion: "context.v2", schemaVersion: "schema.v8", value: { record: { score: 2 } } },
+        context: {
+          projectionVersion: "context.v2",
+          schemaVersion: "schema.v8",
+          roots: [{ root: "record", bindings: [{ id: "score", value: { kind: "integer", value: 2 } }] }],
+        },
       },
     };
     expect(decodeM08OperationRequest(request)).toEqual(request);
@@ -57,7 +61,7 @@ describe("M08 internal domain contract v1", () => {
 
   it("supports all documented operation families without making HTTP schemas", () => {
     const base = { contractVersion: M08_CONTRACT_VERSION, limits };
-    const context = { projectionVersion: "context.v1", schemaVersion: "schema.v1", value: {} };
+    const context = { projectionVersion: "context.v1", schemaVersion: "schema.v1", roots: [] };
     const requests = [
       { ...base, operation: "parse", payload: { source: "1 + 1", languageVersion: "expr.v1" } },
       { ...base, operation: "validate", payload: { source: "1 + 1", languageVersion: "expr.v1" } },

@@ -1,5 +1,9 @@
 import { Type, type Static, type TSchema } from "@fastify/type-provider-typebox";
 import { Value } from "typebox/value";
+import { M08ContextProjectionSchema, type M08ContextProjection } from "./context-contracts.js";
+
+export { M08ContextProjectionSchema } from "./context-contracts.js";
+export type { M08ContextProjection } from "./context-contracts.js";
 
 /** Internal M08 contracts only; these schemas are not public HTTP contracts. */
 export const M08_CONTRACT_VERSION = "m08.domain.v1" as const;
@@ -48,17 +52,6 @@ export const M08ResourceBudgetSchema = Type.Object(
   noAdditionalProperties,
 );
 export type M08ResourceBudget = Static<typeof M08ResourceBudgetSchema>;
-
-/** Owner-projected context. Authority and value semantics remain with M09/M04/M05. */
-export const M08ContextProjectionSchema = Type.Object(
-  {
-    projectionVersion: revision,
-    schemaVersion: revision,
-    value: Type.Unknown(),
-  },
-  noAdditionalProperties,
-);
-export type M08ContextProjection = Static<typeof M08ContextProjectionSchema>;
 
 export const M08OperationKindSchema = Type.Union([
   Type.Literal("parse"),
