@@ -4,6 +4,7 @@ import { M05FieldTypeError, normalizeM05FieldValue, type M05CanonicalValue, type
 
 const MAX_CONSTRAINTS = 8;
 const MAX_PERMITTED_VALUES = 256;
+const MAX_UNIQUE_CONSTRAINTS = 64;
 
 const rangeConfiguration = Type.Object({
   min: Type.Optional(Type.Unknown()),
@@ -27,6 +28,13 @@ const patternConfiguration = Type.Object({
 const structuredConfiguration = Type.Object({
   requiredKeys: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 32 })),
 }, { additionalProperties: false });
+const uniqueConfiguration = Type.Object({
+  scope: Type.Union([Type.Literal("tenant"), Type.Literal("object"), Type.Literal("declared")]),
+  caseSensitive: Type.Optional(Type.Boolean()),
+  nulls: Type.Optional(Type.Union([Type.Literal("distinct"), Type.Literal("equal")])),
+  groupId: Type.Optional(Type.String({ minLength: 1, maxLength: 48, pattern: "^[a-z][a-z0-9_]*$" })),
+  scopeFieldIds: Type.Optional(Type.Array(Type.String({ format: "uuid" }), { minItems: 1, maxItems: 8 })),
+}, { additionalProperties: false });
 
 export const M05FieldConstraintInputSchema = Type.Union([
   Type.Object({ kind: Type.Literal("range"), configuration: rangeConfiguration }, { additionalProperties: false }),
@@ -35,8 +43,9 @@ export const M05FieldConstraintInputSchema = Type.Union([
   Type.Object({ kind: Type.Literal("permitted_values"), configuration: permittedValuesConfiguration }, { additionalProperties: false }),
   Type.Object({ kind: Type.Literal("pattern"), configuration: patternConfiguration }, { additionalProperties: false }),
   Type.Object({ kind: Type.Literal("structured"), configuration: structuredConfiguration }, { additionalProperties: false }),
+  Type.Object({ kind: Type.Literal("unique"), configuration: uniqueConfiguration }, { additionalProperties: false }),
 ]);
-export const M05FieldConstraintsInputSchema = Type.Array(M05FieldConstraintInputSchema, { maxItems: MAX_CONSTRAINTS });
+export const M05FieldConstraintsInputSchema = Type.Array(M05FieldConstraintInputSchema, { maxItems: MAX_CONSTRAINTS + MAX_UNIQUE_CONSTRAINTS });
 
 export const M05FieldConstraintSchema = Type.Union([
   Type.Object({ kind: Type.Literal("range"), configuration: rangeConfiguration }, { additionalProperties: false }),
@@ -45,10 +54,21 @@ export const M05FieldConstraintSchema = Type.Union([
   Type.Object({ kind: Type.Literal("permitted_values"), configuration: Type.Object({ values: Type.Array(Type.Unknown(), { minItems: 1, maxItems: MAX_PERMITTED_VALUES }) }, { additionalProperties: false }) }, { additionalProperties: false }),
   Type.Object({ kind: Type.Literal("pattern"), configuration: patternConfiguration }, { additionalProperties: false }),
   Type.Object({ kind: Type.Literal("structured"), configuration: structuredConfiguration }, { additionalProperties: false }),
+  Type.Object({ kind: Type.Literal("unique"), configuration: uniqueConfiguration }, { additionalProperties: false }),
 ]);
 
 export type M05FieldConstraintInput = Static<typeof M05FieldConstraintInputSchema>;
 export type M05FieldConstraint = Static<typeof M05FieldConstraintSchema>;
+
+export function m05FieldConstraintKey(constraint: M05FieldConstraint): string {
+  if (constraint.kind !== "unique") return constraint.kind;
+  const configuration: unknown = constraint.configuration;
+  const groupId = typeof configuration === "object" && configuration !== null && !Array.isArray(configuration)
+    ? (configuration as { groupId?: unknown }).groupId
+    : undefined;
+  if (groupId !== undefined && (typeof groupId !== "string" || !/^[a-z][a-z0-9_]*$/.test(groupId))) return "unique_invalid";
+  return groupId === undefined ? "unique" : `unique_${groupId}`;
+}
 
 export class M05FieldConstraintError extends TypeError {
   constructor(public readonly path: string) {
@@ -66,13 +86,17 @@ export function normalizeM05FieldConstraints(
   if (input === undefined) return Object.freeze([]);
   if (!Value.Check(M05FieldConstraintsInputSchema, input)) throw new M05FieldConstraintError("constraints");
   const constraints = input as M05FieldConstraintInput[];
-  if (new Set(constraints.map(({ kind }) => kind)).size !== constraints.length) {
+      if (new Set(constraints.filter(({ kind }) => kind !== "unique").map(({ kind }) => kind)).size !== constraints.filter(({ kind }) => kind !== "unique").length ||
+          constraints.filter(({ kind }) => kind === "unique").length > MAX_UNIQUE_CONSTRAINTS) {
     throw new M05FieldConstraintError("constraints");
   }
+      const uniqueGroupIds = constraints.filter(({ kind }) => kind === "unique")
+        .map(({ configuration }) => (configuration as { groupId?: string }).groupId ?? "__single__");
+      if (new Set(uniqueGroupIds).size !== uniqueGroupIds.length) throw new M05FieldConstraintError("constraints");
 
   const normalized = constraints.map((constraint) => normalizeConstraint(constraint, type, typeConfiguration));
   return Object.freeze(normalized
-    .sort((left, right) => compareStrings(left.kind, right.kind))
+    .sort((left, right) => compareStrings(left.kind, right.kind) || compareStrings(JSON.stringify(left.configuration), JSON.stringify(right.configuration)))
     .map((constraint) => deepFreeze(constraint)));
 }
 
@@ -125,6 +149,9 @@ export function validateM05FieldConstraints(
             requiredKeys?.some((key) => !Object.hasOwn(value, key))) failures.push("constraint.structured");
         break;
       }
+      case "unique":
+        // Record-set uniqueness is enforced by M04 inside the write transaction.
+        break;
     }
   }
   return Object.freeze(failures);
@@ -183,6 +210,29 @@ function normalizeConstraint(
       const properties = typeConfiguration.properties as Record<string, unknown>;
       if (new Set(requiredKeys).size !== requiredKeys.length || requiredKeys.some((key) => !Object.hasOwn(properties, key))) invalid("constraints.structured");
       return { kind: "structured", configuration: { requiredKeys: [...requiredKeys].sort(compareStrings) } };
+    }
+    case "unique": {
+      const { scope, caseSensitive = true, nulls = "distinct", groupId, scopeFieldIds = [] } = configuration as {
+        scope: "tenant" | "object" | "declared";
+        caseSensitive?: boolean;
+        nulls?: "distinct" | "equal";
+        groupId?: string;
+        scopeFieldIds?: string[];
+      };
+      if (type !== "text" && type !== "long_text" && caseSensitive !== true) invalid("constraints.unique.caseSensitive");
+      if ((scope === "declared") !== (scopeFieldIds.length > 0) || new Set(scopeFieldIds.map((id) => id.toLowerCase())).size !== scopeFieldIds.length) {
+        invalid("constraints.unique.scopeFieldIds");
+      }
+      return {
+        kind: "unique",
+        configuration: {
+          scope,
+          caseSensitive,
+          nulls,
+          ...(groupId === undefined ? {} : { groupId }),
+          ...(scopeFieldIds.length === 0 ? {} : { scopeFieldIds: scopeFieldIds.map((id) => id.toLowerCase()).sort(compareStrings) }),
+        },
+      };
     }
   }
 }

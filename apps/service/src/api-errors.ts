@@ -94,11 +94,12 @@ export function mapPublicApiError(error: unknown): PublicApiErrorResult | null {
     const retryable = error.retryable;
     const conflict = error.code === "VERSION_CONFLICT" ||
       error.code === "UNIQUE_CONFLICT" ||
+      error.code === "M05_UNIQUENESS_CONFLICT" ||
       error.code === "REFERENCE_CONFLICT";
     return {
       statusCode: retryable ? 503 : conflict ? 409 : 503,
       body: {
-        error: retryable || !conflict
+        error: retryable || !conflict || error.code === "M05_UNIQUENESS_CONFLICT"
           ? "The request could not be completed."
           : error.message,
         code: error.code,

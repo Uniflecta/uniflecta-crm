@@ -87,3 +87,14 @@ export {
   type M05ExpressionRuleOperations,
   type M05RuleResultType,
 } from "./rules.js";
+export {
+  M05UniquenessCandidateError,
+  M05UniquenessConflictError,
+  M05UniquenessDefinitionError,
+  acquireM05UniquenessLocks,
+  enforceM05UniquenessAtomically,
+  prepareM05UniquenessClaims,
+  validateM05UniquenessDefinitions,
+  type M05UniquenessClaim,
+  type M05UniqueScope,
+} from "./uniqueness.js";

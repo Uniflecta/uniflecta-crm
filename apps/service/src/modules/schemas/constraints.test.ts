@@ -88,4 +88,23 @@ describe("M05 static field constraints", () => {
       { kind: "permitted_values", configuration: { values: ["not-an-option"] } },
     ], "enumeration", { values: ["allowed"] })).toThrow(M05FieldConstraintError);
   });
+
+  it("normalizes uniqueness scope, case, null policy, and composite membership", () => {
+    expect(normalizeM05FieldConstraints([
+      { kind: "unique", configuration: { scope: "tenant", caseSensitive: false } },
+      { kind: "unique", configuration: { scope: "declared", groupId: "address", scopeFieldIds: ["00000000-0000-4000-8000-000000000001"] } },
+    ], "text", {})).toEqual([
+      { kind: "unique", configuration: {
+        scope: "declared", caseSensitive: true, nulls: "distinct", groupId: "address",
+        scopeFieldIds: ["00000000-0000-4000-8000-000000000001"],
+      } },
+      { kind: "unique", configuration: { scope: "tenant", caseSensitive: false, nulls: "distinct" } },
+    ]);
+    expect(() => normalizeM05FieldConstraints([
+      { kind: "unique", configuration: { scope: "declared" } },
+    ], "integer", {})).toThrow(M05FieldConstraintError);
+    expect(() => normalizeM05FieldConstraints([
+      { kind: "unique", configuration: { scope: "tenant", caseSensitive: false } },
+    ], "integer", {})).toThrow(M05FieldConstraintError);
+  });
 });

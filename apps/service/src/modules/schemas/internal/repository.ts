@@ -23,6 +23,8 @@ import type {
   M05SchemaRevisionReference,
   M05SchemaRevisionSnapshot,
 } from "../contracts.js";
+import { m05FieldConstraintKey, type M05FieldConstraint } from "../constraints.js";
+import { validateM05UniquenessDefinitions } from "../uniqueness.js";
 import {
   M05FieldDefinitionError,
   createM05DefinitionMetadata,
@@ -154,7 +156,9 @@ export class M05Repository {
     return normalizeM05FieldDefinitionView({
       ...row,
       constraints: constraints.map(({ constraintKey, constraintKind, configuration }) =>
-        constraintKey === constraintKind ? { kind: constraintKind, configuration } : { kind: constraintKind, configuration: null }),
+        constraintKey === m05FieldConstraintKey({ kind: constraintKind, configuration } as M05FieldConstraint)
+          ? { kind: constraintKind, configuration }
+          : { kind: constraintKind, configuration: null }),
       localizations: localizations.map((localization) => ({
         ...localization,
         ...(localization.description === null ? { description: undefined } : {}),
@@ -403,6 +407,11 @@ export class M05Repository {
     if (rows.length > 512) {
       issues.push({ code: "M05_SCHEMA_FIELD_LIMIT_EXCEEDED", path: "fields" });
     }
+    try {
+      validateM05UniquenessDefinitions(fields);
+    } catch {
+      issues.push({ code: "M05_UNIQUENESS_DEFINITION_INVALID", path: "constraints" });
+    }
     return {
       revision: reference,
       fields,
@@ -514,7 +523,7 @@ export class M05Repository {
           schemaId: input.schemaId,
           schemaRevision: input.revision,
           fieldId,
-          constraintKey: constraint.kind,
+          constraintKey: m05FieldConstraintKey(constraint),
           constraintKind: constraint.kind,
           configuration: constraint.configuration,
         })));
