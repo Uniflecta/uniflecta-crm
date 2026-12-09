@@ -29,6 +29,13 @@ module.exports = {
       to: { path: "(^|/)modules/objects/internal/" },
     },
     {
+      name: "m05-persistence-is-private",
+      comment: "Only M05 implementation files may import its persistence internals.",
+      severity: "error",
+      from: { path: "(^|/)apps/service/src/(?!modules/schemas/internal/)" },
+      to: { path: "(^|/)modules/schemas/internal/" },
+    },
+    {
       name: "no-shared-package-to-app-imports",
       comment: "Future shared packages must not depend on either application.",
       severity: "error",

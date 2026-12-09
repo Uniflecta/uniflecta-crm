@@ -1,0 +1,172 @@
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { Pool } from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { ServiceConfig } from "../../../config.js";
+import { ConcurrencyError } from "../../../persistence/concurrency.js";
+import { createDatabase } from "../../../persistence/database.js";
+import * as schema from "../../../persistence/schema.js";
+import {
+  schemaDefinitions,
+  schemaDefinitionRevisions,
+  schemaFieldIdentities,
+  tenants,
+} from "../../../persistence/schema.js";
+import { createOperationContext } from "../../../security/operation-context.js";
+import { M05Repository } from "./repository.js";
+
+const databaseUrl = process.env.MIGRATION_TEST_DATABASE_URL;
+const describeIfDatabase = databaseUrl ? describe : describe.skip;
+
+describeIfDatabase("M05 repository PostgreSQL integration", () => {
+  const databaseName = `m05_repository_test_${randomUUID().replaceAll("-", "")}`;
+  let adminPool: Pool;
+  let serviceDatabase: ReturnType<typeof createDatabase>;
+  let repository: M05Repository;
+
+  beforeAll(async () => {
+    adminPool = new Pool({ connectionString: databaseUrl!, max: 1 });
+    const isolatedUrl = new URL(databaseUrl!);
+    isolatedUrl.pathname = `/${databaseName}`;
+    await adminPool.query(`CREATE DATABASE "${databaseName}"`);
+    const migrationPool = new Pool({ connectionString: isolatedUrl.toString(), max: 1 });
+    try {
+      await migrate(drizzle(migrationPool, { schema }), {
+        migrationsFolder: new URL("../../../../drizzle/", import.meta.url).pathname,
+      });
+    } finally {
+      await migrationPool.end();
+    }
+    const config: ServiceConfig = {
+      environment: "test",
+      databaseUrl: isolatedUrl.toString(),
+      host: "127.0.0.1",
+      port: 3001,
+      poolMax: 1,
+      connectionTimeoutMs: 5_000,
+      statementTimeoutMs: 30_000,
+      lockTimeoutMs: 5_000,
+      trustedProxyRanges: [],
+      allowTestIdentityHeader: false,
+      localAuthenticationEnabled: false,
+      localAuthenticationMinimumPasswordLength: 15,
+      browserSignInEnabled: false,
+      oidc: null,
+    };
+    serviceDatabase = createDatabase(config);
+    repository = new M05Repository(serviceDatabase);
+  }, 30_000);
+
+  afterAll(async () => {
+    await serviceDatabase?.close();
+    if (adminPool) {
+      await adminPool.query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+        [databaseName],
+      );
+      await adminPool.query(`DROP DATABASE IF EXISTS "${databaseName}"`);
+      await adminPool.end();
+    }
+  });
+
+  it("derives tenant scope from verified context and hides foreign schemas", async () => {
+    const tenantId = randomUUID();
+    const otherTenantId = randomUUID();
+    const context = createTenantContext("m05-tenant-scope-test", tenantId);
+    const otherContext = createTenantContext("m05-other-tenant-test", otherTenantId);
+    await serviceDatabase.orm.insert(tenants).values([
+      { id: tenantId, name: "M05 repository tenant" },
+      { id: otherTenantId, name: "M05 repository other tenant" },
+    ]);
+    const schemaId = randomUUID();
+    await serviceDatabase.orm.insert(schemaDefinitions).values({
+      id: schemaId,
+      tenantId,
+      namespace: "core",
+      schemaKey: "contact",
+    });
+    await serviceDatabase.orm.insert(schemaDefinitionRevisions).values({
+      tenantId,
+      schemaId,
+      revision: 1,
+    });
+
+    await expect(repository.getSchemaIdentity({ context, schemaId })).resolves.toMatchObject({
+      id: schemaId,
+      namespace: "core",
+      schemaKey: "contact",
+      status: "active",
+      version: 1,
+    });
+    await expect(repository.getSchemaIdentity({ context: otherContext, schemaId })).resolves.toBeNull();
+    await expect(repository.getSchemaRevision({ context, schemaId, revision: 1 })).resolves.toMatchObject({
+      schemaId,
+      revision: 1,
+      status: "draft",
+    });
+    await expect(repository.getSchemaRevision({ context: otherContext, schemaId, revision: 1 })).resolves.toBeNull();
+    await expect(repository.getSchemaIdentity({
+      context: createOperationContext("m05-anonymous-test"),
+      schemaId,
+    })).rejects.toThrow(TypeError);
+
+    await serviceDatabase.orm.delete(schemaFieldIdentities).where(eq(schemaFieldIdentities.tenantId, tenantId));
+    await serviceDatabase.orm.delete(schemaDefinitionRevisions).where(eq(schemaDefinitionRevisions.tenantId, tenantId));
+    await serviceDatabase.orm.delete(schemaDefinitions).where(eq(schemaDefinitions.tenantId, tenantId));
+    await serviceDatabase.orm.delete(tenants).where(eq(tenants.id, tenantId));
+    await serviceDatabase.orm.delete(tenants).where(eq(tenants.id, otherTenantId));
+  });
+
+  it("reuses the caller transaction for rollback and maps uniqueness conflicts safely", async () => {
+    const tenantId = randomUUID();
+    const context = createTenantContext("m05-transaction-test", tenantId);
+    await serviceDatabase.orm.insert(tenants).values({ id: tenantId, name: "M05 transaction tenant" });
+    const schemaId = randomUUID();
+    await serviceDatabase.orm.insert(schemaDefinitions).values({
+      id: schemaId,
+      tenantId,
+      namespace: "core",
+      schemaKey: "contact",
+    });
+
+    const rolledBackFieldId = randomUUID();
+    await expect(serviceDatabase.transaction(context, async (transaction, operationContext) => {
+      await repository.createFieldIdentity(transaction, {
+        context: operationContext,
+        schemaId,
+        fieldId: rolledBackFieldId,
+      });
+      throw new Error("force M05 transaction rollback");
+    })).rejects.toThrow("force M05 transaction rollback");
+    await expect(serviceDatabase.orm.select().from(schemaFieldIdentities)
+      .where(eq(schemaFieldIdentities.id, rolledBackFieldId))).resolves.toHaveLength(0);
+
+    const fieldId = randomUUID();
+    await serviceDatabase.transaction(context, (transaction, operationContext) =>
+      repository.createFieldIdentity(transaction, { context: operationContext, schemaId, fieldId }),
+    );
+    await expect(serviceDatabase.transaction(context, (transaction, operationContext) =>
+      repository.createFieldIdentity(transaction, { context: operationContext, schemaId, fieldId }),
+    )).rejects.toMatchObject({
+      name: "ConcurrencyError",
+      code: "UNIQUE_CONFLICT",
+      message: "The requested change conflicts with an existing record.",
+    } satisfies Partial<ConcurrencyError>);
+
+    // Field identities are intentionally durable and cannot be deleted. This
+    // entire disposable database is dropped by afterAll, so leave its rows intact.
+  });
+});
+
+function createTenantContext(requestId: string, tenantId: string) {
+  return createOperationContext(requestId, {
+    contractVersion: "m09.v1",
+    issuer: "integration-test",
+    subjectId: randomUUID(),
+    actorId: randomUUID(),
+    tenantId,
+    membershipId: randomUUID(),
+  });
+}

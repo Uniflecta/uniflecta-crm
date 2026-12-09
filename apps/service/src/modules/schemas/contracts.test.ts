@@ -1,0 +1,45 @@
+import { Value } from "typebox/value";
+import { describe, expect, it } from "vitest";
+import * as publicM05 from "./index.js";
+
+describe("M05 public contracts", () => {
+  it("validates domain views and rejects persistence-shaped extras", () => {
+    expect(Value.Check(publicM05.M05SchemaIdentitySchema, {
+      id: "00000000-0000-4000-8000-000000000001",
+      namespace: "core",
+      schemaKey: "contact",
+      status: "active",
+      version: 1,
+    })).toBe(true);
+    expect(Value.Check(publicM05.M05SchemaIdentitySchema, {
+      id: "00000000-0000-4000-8000-000000000001",
+      namespace: "core",
+      schemaKey: "contact",
+      status: "active",
+      version: 1,
+      tenantId: "00000000-0000-4000-8000-000000000002",
+    })).toBe(false);
+    expect(Value.Check(publicM05.M05SchemaRevisionReferenceSchema, {
+      id: "00000000-0000-4000-8000-000000000003",
+      schemaId: "00000000-0000-4000-8000-000000000001",
+      revision: 1,
+      status: "published",
+      version: 1,
+    })).toBe(true);
+  });
+
+  it("does not export repositories or raw persistence tables", () => {
+    for (const privateName of [
+      "M05Repository",
+      "schemaDefinitions",
+      "schemaDefinitionRevisions",
+      "schemaFieldIdentities",
+      "schemaFieldDefinitions",
+      "schemaFieldLocalizations",
+      "schemaFieldConstraints",
+      "schemaFieldExpressionReferences",
+    ]) {
+      expect(Object.keys(publicM05)).not.toContain(privateName);
+    }
+  });
+});
