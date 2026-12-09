@@ -60,6 +60,13 @@ describeIfDatabase("M05 repository PostgreSQL integration", () => {
     const allowM05TestOperations: AuthorizationPolicy = {
       isAllowed: async (_actor, action) =>
         action.startsWith("schemas:") || action.startsWith("fields:"),
+      decideField: async (_actor, input) => ({
+        contractVersion: "m09.v1",
+        field: input.field,
+        operation: input.operation,
+        effect: "allow",
+        reason: "allowed",
+      }),
     };
     repository = new M05Repository(serviceDatabase, allowM05TestOperations);
   }, 30_000);
@@ -225,6 +232,94 @@ describeIfDatabase("M05 repository PostgreSQL integration", () => {
     )).rejects.toMatchObject({ statusCode: 403, code: "FORBIDDEN" });
     await serviceDatabase.orm.delete(schemaDefinitions).where(eq(schemaDefinitions.tenantId, tenantId));
     await serviceDatabase.orm.delete(tenants).where(eq(tenants.id, tenantId));
+  });
+
+  it("creates revision-scoped definitions with stable field IDs and reads authorized metadata", async () => {
+    const tenantId = randomUUID();
+    const context = createTenantContext("m05-definition-metadata-test", tenantId);
+    await serviceDatabase.orm.insert(tenants).values({ id: tenantId, name: "M05 definition tenant" });
+    const schemaId = randomUUID();
+    const fieldId = randomUUID();
+    await serviceDatabase.orm.insert(schemaDefinitions).values({
+      id: schemaId,
+      tenantId,
+      namespace: "crm",
+      schemaKey: "contact",
+    });
+    await serviceDatabase.orm.insert(schemaDefinitionRevisions).values([
+      { tenantId, schemaId, revision: 1 },
+      { tenantId, schemaId, revision: 2 },
+    ]);
+
+    await serviceDatabase.transaction(context, (transaction, operationContext) =>
+      repository.createFieldDefinition(transaction, {
+        context: operationContext,
+        schemaId,
+        revision: 1,
+        fieldId,
+        definition: {
+          fieldKey: "display_name",
+          typeKey: "text",
+          typeConfiguration: { nullable: true, maxLength: 80 },
+          required: true,
+          readOnly: false,
+          writeOnce: false,
+          hiddenByDefault: true,
+          localizations: [{ locale: "en-us", label: "Display name", helpText: "Shown on records" }],
+        },
+      }),
+    );
+    await serviceDatabase.transaction(context, (transaction, operationContext) =>
+      repository.createFieldDefinition(transaction, {
+        context: operationContext,
+        schemaId,
+        revision: 2,
+        fieldId,
+        definition: {
+          fieldKey: "preferred_name",
+          typeKey: "text",
+          typeConfiguration: { nullable: true, maxLength: 80 },
+          required: false,
+          readOnly: false,
+          writeOnce: true,
+          hiddenByDefault: false,
+          localizations: [{ locale: "en", label: "Preferred name" }],
+        },
+      }),
+    );
+
+    await expect(repository.getFieldDefinition({ context, schemaId, revision: 1, fieldId })).resolves.toMatchObject({
+      fieldId,
+      fieldKey: "display_name",
+      required: true,
+      nullable: true,
+      hiddenByDefault: true,
+      localizations: [{ locale: "en-US", label: "Display name", helpText: "Shown on records" }],
+    });
+    await expect(repository.getFieldDefinition({ context, schemaId, revision: 2, fieldId })).resolves.toMatchObject({
+      fieldId,
+      fieldKey: "preferred_name",
+      required: false,
+      writeOnce: true,
+      localizations: [{ locale: "en", label: "Preferred name" }],
+    });
+    await expect(serviceDatabase.orm.select().from(schemaFieldIdentities)
+      .where(eq(schemaFieldIdentities.id, fieldId))).resolves.toHaveLength(1);
+
+    const deniedFieldRead = new M05Repository(serviceDatabase, {
+      isAllowed: async () => true,
+      decideField: async (_actor, input) => ({
+        contractVersion: "m09.v1",
+        field: input.field,
+        operation: input.operation,
+        effect: "deny",
+        reason: "explicit_deny",
+      }),
+    });
+    await expect(deniedFieldRead.getFieldDefinition({ context, schemaId, revision: 1, fieldId })).resolves.toBeNull();
+
+    // Schema and field identities intentionally remain durable; the disposable
+    // integration database is dropped by afterAll.
   });
 });
 

@@ -162,6 +162,13 @@
       "when": 1796832000000,
       "tag": "0022_m05_tenant_safe_schema",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796835600000,
+      "tag": "0023_m05_field_definition_metadata",
+      "breakpoints": true
     }
   ]
 }

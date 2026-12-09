@@ -1042,6 +1042,7 @@ export const schemaFieldDefinitions = pgTable(
     typeKey: text("type_key").notNull(),
     lifecycleStatus: text("lifecycle_status").notNull().default("active"),
     typeConfiguration: jsonb("type_configuration").$type<Record<string, unknown>>().notNull().default({}),
+    definitionMetadata: jsonb("definition_metadata").$type<Record<string, unknown>>().notNull().default({}),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [

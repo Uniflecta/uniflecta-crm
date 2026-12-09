@@ -138,9 +138,15 @@ describeIfDatabase("PostgreSQL migrations", () => {
         now(), 'user', $4, 'interactive', 'admin', 'success')`,
       [migrationEvent, migrationTenant, randomUUID(), migrationActor],
     );
-    await applyMigrations(upgradeDatabasePool, 22, 23);
+    await applyMigrations(upgradeDatabasePool, 22, 24);
     expect((await upgradeDatabasePool.query("SELECT id FROM security_sessions WHERE actor_id = $1", [migrationActor])).rowCount).toBe(1);
     expect((await upgradeDatabasePool.query("SELECT event_id FROM audit_events WHERE event_id = $1", [migrationEvent])).rowCount).toBe(1);
+    expect((await upgradeDatabasePool.query(
+      "SELECT definition_metadata FROM schema_field_definitions LIMIT 1",
+    )).rowCount).toBe(0);
+    expect((await upgradeDatabasePool.query(
+      "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
+    )).rows[0].count).toBe(24);
     // Existing organization rows and CRM references remain valid; hierarchy
     // fields are additive and the legacy territory is preserved as retired.
     expect((await upgradeDatabasePool.query("SELECT status FROM territories WHERE id = $1 AND tenant_id = $2", [legacyTerritoryId, legacyAccountTenantId])).rows[0]?.status).toBe("retired");
@@ -172,7 +178,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const result = await cleanDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(result.rows[0].count).toBe(23);
+    expect(result.rows[0].count).toBe(24);
 
     const requiredTables = [
       "tenants",
@@ -276,7 +282,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const migrations = await upgradeDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(migrations.rows[0].count).toBe(23);
+    expect(migrations.rows[0].count).toBe(24);
   });
 
   it("enforces tenant-safe, revision-scoped M05 schema identities and immutable published content", async () => {
@@ -297,6 +303,19 @@ describeIfDatabase("PostgreSQL migrations", () => {
     await cleanDatabasePool.query("INSERT INTO schema_definition_revisions (tenant_id, schema_id, revision) VALUES ($1, $2, 2)", [tenantId, schemaId]);
     await cleanDatabasePool.query("INSERT INTO schema_field_identities (id, tenant_id, schema_id) VALUES ($1, $2, $3)", [fieldId, tenantId, schemaId]);
     await cleanDatabasePool.query("INSERT INTO schema_field_definitions (tenant_id, schema_id, schema_revision, field_id, field_key, type_key) VALUES ($1, $2, 1, $3, 'display_name', 'text')", [tenantId, schemaId, fieldId]);
+    const defaultFieldMetadata = await cleanDatabasePool.query(
+      "SELECT definition_metadata FROM schema_field_definitions WHERE tenant_id = $1 AND schema_id = $2 AND schema_revision = 1 AND field_id = $3",
+      [tenantId, schemaId, fieldId],
+    );
+    expect(defaultFieldMetadata.rows[0].definition_metadata).toEqual({});
+    await expect(cleanDatabasePool.query(
+      "UPDATE schema_field_definitions SET definition_metadata = '[]'::jsonb WHERE tenant_id = $1 AND schema_id = $2 AND schema_revision = 1 AND field_id = $3",
+      [tenantId, schemaId, fieldId],
+    )).rejects.toMatchObject({ code: "23514" });
+    await cleanDatabasePool.query(
+      "UPDATE schema_field_definitions SET definition_metadata = '{\"required\":true,\"nullable\":false,\"readOnly\":false,\"writeOnce\":false,\"hiddenByDefault\":false,\"deprecated\":false,\"protected\":false}'::jsonb WHERE tenant_id = $1 AND schema_id = $2 AND schema_revision = 1 AND field_id = $3",
+      [tenantId, schemaId, fieldId],
+    );
     await cleanDatabasePool.query("INSERT INTO schema_field_localizations (tenant_id, schema_id, schema_revision, field_id, locale, label) VALUES ($1, $2, 1, $3, 'en', 'Display name')", [tenantId, schemaId, fieldId]);
     await cleanDatabasePool.query("INSERT INTO schema_field_constraints (tenant_id, schema_id, schema_revision, field_id, constraint_key, constraint_kind, configuration) VALUES ($1, $2, 1, $3, 'required', 'required', '{\"enabled\":true}')", [tenantId, schemaId, fieldId]);
     await cleanDatabasePool.query("INSERT INTO schema_field_expression_references (tenant_id, schema_id, schema_revision, field_id, expression_id, expression_revision, reference_role) VALUES ($1, $2, 1, $3, $4, 1, 'calculation')", [tenantId, schemaId, fieldId, randomUUID()]);

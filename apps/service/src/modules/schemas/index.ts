@@ -7,6 +7,24 @@ export {
   type M05TenantOperation,
 } from "./contracts.js";
 export {
+  M05FieldDefinitionError,
+  M05FieldDefinitionInputSchema,
+  M05FieldDefinitionSchema,
+  M05FieldLocalizationInputSchema,
+  M05FieldLocalizationSchema,
+  assertM05FieldPresence,
+  assertM05FieldWriteAllowed,
+  isReservedFieldKey,
+  normalizeM05FieldDefinition,
+  normalizeM05FieldDefinitionView,
+  normalizeM05FieldId,
+  type M05FieldDefinition,
+  type M05FieldDefinitionErrorCode,
+  type M05FieldDefinitionInput,
+  type M05FieldLocalization,
+  type M05FieldWriteContext,
+} from "./field-definitions.js";
+export {
   createM05AuthorizationResource,
   decideM05FieldAccess,
   requireM05Authorization,

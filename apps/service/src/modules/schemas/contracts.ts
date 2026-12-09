@@ -1,5 +1,6 @@
 import { Type, type Static } from "@fastify/type-provider-typebox";
 import type { OperationContext } from "../../security/operation-context.js";
+import type { M05FieldDefinition } from "./field-definitions.js";
 
 const UUID = { format: "uuid" } as const;
 
@@ -56,4 +57,9 @@ export interface M05SchemaOperations {
       readonly revision: number;
     },
   ): Promise<M05SchemaRevisionReference | null>;
+  getFieldDefinition(input: M05TenantOperation & {
+    readonly schemaId: string;
+    readonly revision: number;
+    readonly fieldId: string;
+  }): Promise<M05FieldDefinition | null>;
 }

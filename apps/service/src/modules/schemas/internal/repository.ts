@@ -5,10 +5,13 @@ import {
   schemaDefinitions,
   schemaDefinitionRevisions,
   schemaFieldIdentities,
+  schemaFieldDefinitions,
+  schemaFieldLocalizations,
 } from "../../../persistence/schema.js";
 import type { OperationContext } from "../../../security/operation-context.js";
 import {
   AuthorizationDeniedError,
+  decideM05FieldAccess,
   denyAllAuthorization,
   requireM05Authorization,
   type AuthorizationPolicy,
@@ -17,6 +20,14 @@ import type {
   M05SchemaIdentity,
   M05SchemaRevisionReference,
 } from "../contracts.js";
+import {
+  createM05DefinitionMetadata,
+  normalizeM05FieldDefinition,
+  normalizeM05FieldId,
+  normalizeM05FieldDefinitionView,
+  type M05FieldDefinition,
+  type M05FieldDefinitionInput,
+} from "../field-definitions.js";
 
 /** Private M05 persistence adapter. All tenant scope is derived from verified context. */
 export class M05Repository {
@@ -75,6 +86,56 @@ export class M05Repository {
     return row ? toSchemaRevisionReference(row) : null;
   }
 
+  async getFieldDefinition(input: {
+    readonly context: OperationContext;
+    readonly schemaId: string;
+    readonly revision: number;
+    readonly fieldId: string;
+  }): Promise<M05FieldDefinition | null> {
+    const tenantId = requireTenantId(input.context);
+    if (!await mayReadSchema(input.context, this.authorization, input.schemaId)) return null;
+    const decision = await decideM05FieldAccess(requireActor(input.context), this.authorization, {
+      operation: "read",
+      fieldId: input.fieldId,
+      schemaId: input.schemaId,
+    });
+    if (decision.effect !== "allow") return null;
+    const [row] = await this.database.orm.select({
+      schemaId: schemaFieldDefinitions.schemaId,
+      schemaRevision: schemaFieldDefinitions.schemaRevision,
+      fieldId: schemaFieldDefinitions.fieldId,
+      fieldKey: schemaFieldDefinitions.fieldKey,
+      typeKey: schemaFieldDefinitions.typeKey,
+      typeConfiguration: schemaFieldDefinitions.typeConfiguration,
+      lifecycleStatus: schemaFieldDefinitions.lifecycleStatus,
+      definitionMetadata: schemaFieldDefinitions.definitionMetadata,
+    })
+      .from(schemaFieldDefinitions)
+      .where(and(
+        eq(schemaFieldDefinitions.tenantId, tenantId),
+        eq(schemaFieldDefinitions.schemaId, input.schemaId),
+        eq(schemaFieldDefinitions.schemaRevision, input.revision),
+        eq(schemaFieldDefinitions.fieldId, input.fieldId),
+      ))
+      .limit(1);
+    if (!row) return null;
+    const localizations = await this.database.orm.select({
+      locale: schemaFieldLocalizations.locale,
+      label: schemaFieldLocalizations.label,
+      description: schemaFieldLocalizations.description,
+      helpText: schemaFieldLocalizations.helpText,
+      displayFormat: schemaFieldLocalizations.displayFormat,
+    })
+      .from(schemaFieldLocalizations)
+      .where(and(
+        eq(schemaFieldLocalizations.tenantId, tenantId),
+        eq(schemaFieldLocalizations.schemaId, input.schemaId),
+        eq(schemaFieldLocalizations.schemaRevision, input.revision),
+        eq(schemaFieldLocalizations.fieldId, input.fieldId),
+      ));
+    return normalizeM05FieldDefinitionView({ ...row, localizations });
+  }
+
   /**
    * Create a durable field identity inside the caller-owned transaction.
    * Definitions, drafts, and publication lifecycle remain outside this adapter.
@@ -101,6 +162,88 @@ export class M05Repository {
         tenantId,
         schemaId: input.schemaId,
       });
+    } catch (error) {
+      throw classifyPostgresWriteError(error) ?? error;
+    }
+  }
+
+  /**
+   * Create a field snapshot in a draft revision. Reusing an existing stable ID
+   * permits an explicit rename/localization change in a later revision; IDs
+   * themselves remain immutable and are never deleted or reassigned.
+   */
+  async createFieldDefinition(
+    transaction: ServiceTransaction,
+    input: {
+      readonly context: OperationContext;
+      readonly schemaId: string;
+      readonly revision: number;
+      readonly fieldId: string;
+      readonly definition: M05FieldDefinitionInput;
+    },
+  ): Promise<void> {
+    const tenantId = requireTenantId(input.context);
+    const actor = requireActor(input.context);
+    const fieldId = normalizeM05FieldId(input.fieldId);
+    await requireM05Authorization(actor, this.authorization, "schemas:manage", "schema", {
+      resourceId: input.schemaId,
+    });
+
+    const [revision] = await transaction
+      .select({ status: schemaDefinitionRevisions.lifecycleStatus, namespace: schemaDefinitions.namespace })
+      .from(schemaDefinitionRevisions)
+      .innerJoin(schemaDefinitions, and(
+        eq(schemaDefinitions.tenantId, schemaDefinitionRevisions.tenantId),
+        eq(schemaDefinitions.id, schemaDefinitionRevisions.schemaId),
+      ))
+      .where(and(
+        eq(schemaDefinitionRevisions.tenantId, tenantId),
+        eq(schemaDefinitionRevisions.schemaId, input.schemaId),
+        eq(schemaDefinitionRevisions.revision, input.revision),
+      ))
+      .limit(1);
+    if (!revision) throw new TypeError("M05 schema revision is unavailable.");
+    if (revision.status !== "draft") throw new TypeError("M05 field definitions can only be added to drafts.");
+
+    const definition = normalizeM05FieldDefinition(input.definition, revision.namespace);
+    try {
+      const [identity] = await transaction.select({ id: schemaFieldIdentities.id })
+        .from(schemaFieldIdentities)
+        .where(and(
+          eq(schemaFieldIdentities.tenantId, tenantId),
+          eq(schemaFieldIdentities.schemaId, input.schemaId),
+          eq(schemaFieldIdentities.id, fieldId),
+        ))
+        .limit(1);
+      if (!identity) {
+        await transaction.insert(schemaFieldIdentities).values({
+          id: fieldId,
+          tenantId,
+          schemaId: input.schemaId,
+        });
+      }
+
+      await transaction.insert(schemaFieldDefinitions).values({
+        tenantId,
+        schemaId: input.schemaId,
+        schemaRevision: input.revision,
+        fieldId,
+        fieldKey: definition.fieldKey,
+        typeKey: definition.typeKey,
+        typeConfiguration: definition.typeConfiguration,
+        definitionMetadata: createM05DefinitionMetadata(definition),
+      });
+      await transaction.insert(schemaFieldLocalizations).values(definition.localizations.map((localization) => ({
+        tenantId,
+        schemaId: input.schemaId,
+        schemaRevision: input.revision,
+        fieldId,
+        locale: localization.locale,
+        label: localization.label,
+        description: localization.description ?? null,
+        helpText: localization.helpText ?? null,
+        displayFormat: localization.displayFormat,
+      })));
     } catch (error) {
       throw classifyPostgresWriteError(error) ?? error;
     }
