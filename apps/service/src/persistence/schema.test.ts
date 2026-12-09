@@ -58,6 +58,13 @@ describe("service persistence schema", () => {
         "opportunity_contacts",
         "sales_pipelines",
         "sales_pipeline_stages",
+        "schema_definitions",
+        "schema_definition_revisions",
+        "schema_field_identities",
+        "schema_field_definitions",
+        "schema_field_localizations",
+        "schema_field_constraints",
+        "schema_field_expression_references",
       ]),
     );
   });

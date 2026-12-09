@@ -959,6 +959,175 @@ const auditColumns = () => ({
   version: integer("version").notNull().default(1),
 });
 
+/** Stable tenant-owned schema identity. Lifecycle changes are governance-owned. */
+export const schemaDefinitions = pgTable(
+  "schema_definitions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    namespace: text("namespace").notNull(),
+    schemaKey: text("schema_key").notNull(),
+    lifecycleStatus: text("lifecycle_status").notNull().default("active"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+  },
+  (table) => [
+    uniqueIndex("schema_definitions_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("schema_definitions_tenant_namespace_key_uq").on(table.tenantId, table.namespace, table.schemaKey),
+    foreignKey({ name: "schema_definitions_tenant_fk", columns: [table.tenantId], foreignColumns: [tenants.id] }),
+    check("schema_definitions_namespace_nonempty_ck", sql`length(trim(${table.namespace})) > 0`),
+    check("schema_definitions_key_ck", sql`${table.schemaKey} ~ '^[a-z][a-z0-9_]*$'`),
+    check("schema_definitions_lifecycle_ck", sql`${table.lifecycleStatus} IN ('active', 'deprecated', 'retired')`),
+    check("schema_definitions_retired_consistency_ck", sql`(${table.lifecycleStatus} = 'retired') = (${table.retiredAt} IS NOT NULL)`),
+    check("schema_definitions_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/** Revision content; M18 remains the authority for operational publication. */
+export const schemaDefinitionRevisions = pgTable(
+  "schema_definition_revisions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    schemaId: uuid("schema_id").notNull(),
+    revision: integer("revision").notNull(),
+    lifecycleStatus: text("lifecycle_status").notNull().default("draft"),
+    metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    publishedAt: timestamp("published_at", { withTimezone: true }),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    version: integer("version").notNull().default(1),
+  },
+  (table) => [
+    uniqueIndex("schema_definition_revisions_tenant_id_id_uq").on(table.tenantId, table.id),
+    uniqueIndex("schema_definition_revisions_tenant_schema_revision_uq").on(table.tenantId, table.schemaId, table.revision),
+    uniqueIndex("schema_definition_revisions_exact_pin_uq").on(table.tenantId, table.schemaId, table.id, table.revision),
+    foreignKey({ name: "schema_definition_revisions_schema_fk", columns: [table.tenantId, table.schemaId], foreignColumns: [schemaDefinitions.tenantId, schemaDefinitions.id] }),
+    check("schema_definition_revisions_revision_positive_ck", sql`${table.revision} > 0`),
+    check("schema_definition_revisions_lifecycle_ck", sql`${table.lifecycleStatus} IN ('draft', 'published', 'deprecated', 'retired')`),
+    check("schema_definition_revisions_metadata_object_ck", sql`jsonb_typeof(${table.metadata}) = 'object'`),
+    check("schema_definition_revisions_publication_ck", sql`(${table.lifecycleStatus} IN ('published', 'deprecated', 'retired')) = (${table.publishedAt} IS NOT NULL)`),
+    check("schema_definition_revisions_retired_consistency_ck", sql`(${table.lifecycleStatus} = 'retired') = (${table.retiredAt} IS NOT NULL)`),
+    check("schema_definition_revisions_version_positive_ck", sql`${table.version} > 0`),
+  ],
+);
+
+/** Durable field identity; field IDs and machine keys are never recycled. */
+export const schemaFieldIdentities = pgTable(
+  "schema_field_identities",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    schemaId: uuid("schema_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("schema_field_identities_tenant_schema_id_uq").on(table.tenantId, table.schemaId, table.id),
+    foreignKey({ name: "schema_field_identities_schema_fk", columns: [table.tenantId, table.schemaId], foreignColumns: [schemaDefinitions.tenantId, schemaDefinitions.id] }),
+  ],
+);
+
+/** Field semantics are snapshotted per schema revision; values remain M04-owned. */
+export const schemaFieldDefinitions = pgTable(
+  "schema_field_definitions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    schemaId: uuid("schema_id").notNull(),
+    schemaRevision: integer("schema_revision").notNull(),
+    fieldId: uuid("field_id").notNull(),
+    fieldKey: text("field_key").notNull(),
+    typeKey: text("type_key").notNull(),
+    lifecycleStatus: text("lifecycle_status").notNull().default("active"),
+    typeConfiguration: jsonb("type_configuration").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("schema_field_definitions_tenant_revision_field_uq").on(table.tenantId, table.schemaId, table.schemaRevision, table.fieldId),
+    uniqueIndex("schema_field_definitions_tenant_revision_key_uq").on(table.tenantId, table.schemaId, table.schemaRevision, table.fieldKey),
+    uniqueIndex("schema_field_definitions_tenant_revision_field_row_uq").on(table.tenantId, table.schemaId, table.schemaRevision, table.fieldId, table.id),
+    foreignKey({ name: "schema_field_definitions_revision_fk", columns: [table.tenantId, table.schemaId, table.schemaRevision], foreignColumns: [schemaDefinitionRevisions.tenantId, schemaDefinitionRevisions.schemaId, schemaDefinitionRevisions.revision] }),
+    foreignKey({ name: "schema_field_definitions_identity_fk", columns: [table.tenantId, table.schemaId, table.fieldId], foreignColumns: [schemaFieldIdentities.tenantId, schemaFieldIdentities.schemaId, schemaFieldIdentities.id] }),
+    check("schema_field_definitions_revision_positive_ck", sql`${table.schemaRevision} > 0`),
+    check("schema_field_definitions_key_ck", sql`${table.fieldKey} ~ '^[a-z][a-z0-9_]*$'`),
+    check("schema_field_definitions_type_key_ck", sql`${table.typeKey} ~ '^[a-z][a-z0-9._-]*$'`),
+    check("schema_field_definitions_lifecycle_ck", sql`${table.lifecycleStatus} IN ('active', 'deprecated', 'retired')`),
+    check("schema_field_definitions_type_configuration_object_ck", sql`jsonb_typeof(${table.typeConfiguration}) = 'object'`),
+  ],
+);
+
+/** Locale-specific display metadata, separate from stable field identity. */
+export const schemaFieldLocalizations = pgTable(
+  "schema_field_localizations",
+  {
+    tenantId: uuid("tenant_id").notNull(),
+    schemaId: uuid("schema_id").notNull(),
+    schemaRevision: integer("schema_revision").notNull(),
+    fieldId: uuid("field_id").notNull(),
+    locale: text("locale").notNull(),
+    label: text("label").notNull(),
+    description: text("description"),
+    helpText: text("help_text"),
+    displayFormat: jsonb("display_format").$type<Record<string, unknown>>().notNull().default({}),
+  },
+  (table) => [
+    uniqueIndex("schema_field_localizations_tenant_revision_locale_uq").on(table.tenantId, table.schemaId, table.schemaRevision, table.fieldId, table.locale),
+    foreignKey({ name: "schema_field_localizations_field_fk", columns: [table.tenantId, table.schemaId, table.schemaRevision, table.fieldId], foreignColumns: [schemaFieldDefinitions.tenantId, schemaFieldDefinitions.schemaId, schemaFieldDefinitions.schemaRevision, schemaFieldDefinitions.fieldId] }),
+    check("schema_field_localizations_revision_positive_ck", sql`${table.schemaRevision} > 0`),
+    check("schema_field_localizations_locale_nonempty_ck", sql`length(trim(${table.locale})) > 0`),
+    check("schema_field_localizations_label_nonempty_ck", sql`length(trim(${table.label})) > 0`),
+    check("schema_field_localizations_display_format_object_ck", sql`jsonb_typeof(${table.displayFormat}) = 'object'`),
+  ],
+);
+
+/** Owner-defined constraints are typed references/configuration, not executable SQL. */
+export const schemaFieldConstraints = pgTable(
+  "schema_field_constraints",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    schemaId: uuid("schema_id").notNull(),
+    schemaRevision: integer("schema_revision").notNull(),
+    fieldId: uuid("field_id").notNull(),
+    constraintKey: text("constraint_key").notNull(),
+    constraintKind: text("constraint_kind").notNull(),
+    configuration: jsonb("configuration").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("schema_field_constraints_tenant_field_key_uq").on(table.tenantId, table.schemaId, table.schemaRevision, table.fieldId, table.constraintKey),
+    foreignKey({ name: "schema_field_constraints_field_fk", columns: [table.tenantId, table.schemaId, table.schemaRevision, table.fieldId], foreignColumns: [schemaFieldDefinitions.tenantId, schemaFieldDefinitions.schemaId, schemaFieldDefinitions.schemaRevision, schemaFieldDefinitions.fieldId] }),
+    check("schema_field_constraints_revision_positive_ck", sql`${table.schemaRevision} > 0`),
+    check("schema_field_constraints_key_ck", sql`${table.constraintKey} ~ '^[a-z][a-z0-9_]*$'`),
+    check("schema_field_constraints_kind_ck", sql`${table.constraintKind} ~ '^[a-z][a-z0-9._-]*$'`),
+    check("schema_field_constraints_configuration_object_ck", sql`jsonb_typeof(${table.configuration}) = 'object'`),
+  ],
+);
+
+/** Versioned opaque M08 references; expression parsing/evaluation stays in M08. */
+export const schemaFieldExpressionReferences = pgTable(
+  "schema_field_expression_references",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    schemaId: uuid("schema_id").notNull(),
+    schemaRevision: integer("schema_revision").notNull(),
+    fieldId: uuid("field_id").notNull(),
+    expressionId: uuid("expression_id").notNull(),
+    expressionRevision: integer("expression_revision").notNull(),
+    referenceRole: text("reference_role").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("schema_field_expression_references_tenant_field_expression_role_uq").on(table.tenantId, table.schemaId, table.schemaRevision, table.fieldId, table.expressionId, table.expressionRevision, table.referenceRole),
+    foreignKey({ name: "schema_field_expression_references_field_fk", columns: [table.tenantId, table.schemaId, table.schemaRevision, table.fieldId], foreignColumns: [schemaFieldDefinitions.tenantId, schemaFieldDefinitions.schemaId, schemaFieldDefinitions.schemaRevision, schemaFieldDefinitions.fieldId] }),
+    check("schema_field_expression_references_revision_positive_ck", sql`${table.schemaRevision} > 0 AND ${table.expressionRevision} > 0`),
+    check("schema_field_expression_references_role_ck", sql`${table.referenceRole} ~ '^[a-z][a-z0-9._-]*$'`),
+  ],
+);
+
 /** Stable tenant-owned object identity; revision contents are immutable by contract. */
 export const objectDefinitions = pgTable(
   "object_definitions",
