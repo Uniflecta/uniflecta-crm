@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, asc, desc, eq } from "drizzle-orm";
 import type { ServiceDatabase, ServiceTransaction } from "../../../persistence/database.js";
 import { classifyPostgresWriteError } from "../../../persistence/concurrency.js";
 import {
@@ -7,6 +7,8 @@ import {
   schemaFieldIdentities,
   schemaFieldDefinitions,
   schemaFieldLocalizations,
+  schemaFieldConstraints,
+  schemaFieldExpressionReferences,
 } from "../../../persistence/schema.js";
 import type { OperationContext } from "../../../security/operation-context.js";
 import {
@@ -19,8 +21,10 @@ import {
 import type {
   M05SchemaIdentity,
   M05SchemaRevisionReference,
+  M05SchemaRevisionSnapshot,
 } from "../contracts.js";
 import {
+  M05FieldDefinitionError,
   createM05DefinitionMetadata,
   normalizeM05FieldDefinition,
   normalizeM05FieldId,
@@ -28,6 +32,7 @@ import {
   type M05FieldDefinition,
   type M05FieldDefinitionInput,
 } from "../field-definitions.js";
+import { M05FieldTypeError } from "../type-system.js";
 
 /** Private M05 persistence adapter. All tenant scope is derived from verified context. */
 export class M05Repository {
@@ -137,8 +142,239 @@ export class M05Repository {
   }
 
   /**
+   * Create a new draft by copying an exact source snapshot. This does not
+   * publish, activate, or resolve an operational revision; M18 owns those acts.
+   */
+  async createDraftRevision(input: {
+    readonly transaction: ServiceTransaction;
+    readonly context: OperationContext;
+    readonly schemaId: string;
+    readonly sourceRevision: number;
+  }): Promise<M05SchemaRevisionReference> {
+    const tenantId = requireTenantId(input.context);
+    const actor = requireActor(input.context);
+    await requireM05Authorization(actor, this.authorization, "schemas:manage", "schema", {
+      resourceId: input.schemaId,
+    });
+
+    try {
+      const transaction = input.transaction;
+      const [schema] = await transaction.select({ id: schemaDefinitions.id, status: schemaDefinitions.lifecycleStatus })
+        .from(schemaDefinitions)
+        .where(and(
+          eq(schemaDefinitions.tenantId, tenantId),
+          eq(schemaDefinitions.id, input.schemaId),
+        ))
+        .for("update")
+        .limit(1);
+      if (!schema || schema.status === "retired") throw new TypeError("M05 schema is unavailable.");
+
+      const [source] = await transaction.select()
+        .from(schemaDefinitionRevisions)
+        .where(and(
+          eq(schemaDefinitionRevisions.tenantId, tenantId),
+          eq(schemaDefinitionRevisions.schemaId, input.schemaId),
+          eq(schemaDefinitionRevisions.revision, input.sourceRevision),
+        ))
+        .for("update")
+        .limit(1);
+      if (!source || source.lifecycleStatus === "retired") {
+        throw new TypeError("M05 source schema revision is unavailable.");
+      }
+
+      const [latest] = await transaction.select({ revision: schemaDefinitionRevisions.revision })
+        .from(schemaDefinitionRevisions)
+        .where(and(
+          eq(schemaDefinitionRevisions.tenantId, tenantId),
+          eq(schemaDefinitionRevisions.schemaId, input.schemaId),
+        ))
+        .orderBy(desc(schemaDefinitionRevisions.revision))
+        .limit(1);
+      const nextRevision = (latest?.revision ?? 0) + 1;
+
+      const definitions = await transaction.select()
+        .from(schemaFieldDefinitions)
+        .where(and(
+          eq(schemaFieldDefinitions.tenantId, tenantId),
+          eq(schemaFieldDefinitions.schemaId, input.schemaId),
+          eq(schemaFieldDefinitions.schemaRevision, input.sourceRevision),
+        ));
+      const localizations = await transaction.select()
+        .from(schemaFieldLocalizations)
+        .where(and(
+          eq(schemaFieldLocalizations.tenantId, tenantId),
+          eq(schemaFieldLocalizations.schemaId, input.schemaId),
+          eq(schemaFieldLocalizations.schemaRevision, input.sourceRevision),
+        ));
+      const constraints = await transaction.select()
+        .from(schemaFieldConstraints)
+        .where(and(
+          eq(schemaFieldConstraints.tenantId, tenantId),
+          eq(schemaFieldConstraints.schemaId, input.schemaId),
+          eq(schemaFieldConstraints.schemaRevision, input.sourceRevision),
+        ));
+      const expressions = await transaction.select()
+        .from(schemaFieldExpressionReferences)
+        .where(and(
+          eq(schemaFieldExpressionReferences.tenantId, tenantId),
+          eq(schemaFieldExpressionReferences.schemaId, input.schemaId),
+          eq(schemaFieldExpressionReferences.schemaRevision, input.sourceRevision),
+        ));
+
+      const [createdRevision] = await transaction.insert(schemaDefinitionRevisions).values({
+        tenantId,
+        schemaId: input.schemaId,
+        revision: nextRevision,
+        metadata: source.metadata,
+      }).returning({ id: schemaDefinitionRevisions.id, version: schemaDefinitionRevisions.version });
+      if (!createdRevision) throw new Error("M05 draft revision creation returned no result.");
+      if (definitions.length > 0) {
+        await transaction.insert(schemaFieldDefinitions).values(definitions.map((row) => ({
+          tenantId,
+          schemaId: input.schemaId,
+          schemaRevision: nextRevision,
+          fieldId: row.fieldId,
+          fieldKey: row.fieldKey,
+          typeKey: row.typeKey,
+          lifecycleStatus: row.lifecycleStatus,
+          typeConfiguration: row.typeConfiguration,
+          definitionMetadata: row.definitionMetadata,
+        })));
+      }
+      if (localizations.length > 0) {
+        await transaction.insert(schemaFieldLocalizations).values(localizations.map((row) => ({
+          tenantId,
+          schemaId: input.schemaId,
+          schemaRevision: nextRevision,
+          fieldId: row.fieldId,
+          locale: row.locale,
+          label: row.label,
+          description: row.description,
+          helpText: row.helpText,
+          displayFormat: row.displayFormat,
+        })));
+      }
+      if (constraints.length > 0) {
+        await transaction.insert(schemaFieldConstraints).values(constraints.map((row) => ({
+          tenantId,
+          schemaId: input.schemaId,
+          schemaRevision: nextRevision,
+          fieldId: row.fieldId,
+          constraintKey: row.constraintKey,
+          constraintKind: row.constraintKind,
+          configuration: row.configuration,
+        })));
+      }
+      if (expressions.length > 0) {
+        await transaction.insert(schemaFieldExpressionReferences).values(expressions.map((row) => ({
+          tenantId,
+          schemaId: input.schemaId,
+          schemaRevision: nextRevision,
+          fieldId: row.fieldId,
+          expressionId: row.expressionId,
+          expressionRevision: row.expressionRevision,
+          referenceRole: row.referenceRole,
+        })));
+      }
+
+      return {
+        id: createdRevision.id,
+        schemaId: input.schemaId,
+        revision: nextRevision,
+        status: "draft",
+        version: createdRevision.version,
+      };
+    } catch (error) {
+      throw classifyPostgresWriteError(error) ?? error;
+    }
+  }
+
+  /** Assemble and validate one explicit revision; it never falls back to latest. */
+  async assembleSchemaRevision(input: {
+    readonly context: OperationContext;
+    readonly schemaId: string;
+    readonly revision: number;
+  }): Promise<M05SchemaRevisionSnapshot | null> {
+    const tenantId = requireTenantId(input.context);
+    await requireM05Authorization(requireActor(input.context), this.authorization, "schemas:manage", "schema", {
+      resourceId: input.schemaId,
+    });
+    const [revisionRow] = await this.database.orm.select({
+      id: schemaDefinitionRevisions.id,
+      schemaId: schemaDefinitionRevisions.schemaId,
+      revision: schemaDefinitionRevisions.revision,
+      status: schemaDefinitionRevisions.lifecycleStatus,
+      version: schemaDefinitionRevisions.version,
+    })
+      .from(schemaDefinitionRevisions)
+      .where(and(
+        eq(schemaDefinitionRevisions.tenantId, tenantId),
+        eq(schemaDefinitionRevisions.schemaId, input.schemaId),
+        eq(schemaDefinitionRevisions.revision, input.revision),
+      ))
+      .limit(1);
+    if (!revisionRow) return null;
+    const reference = toSchemaRevisionReference(revisionRow);
+
+    const rows = await this.database.orm.select({ fieldId: schemaFieldDefinitions.fieldId })
+      .from(schemaFieldDefinitions)
+      .where(and(
+        eq(schemaFieldDefinitions.tenantId, tenantId),
+        eq(schemaFieldDefinitions.schemaId, input.schemaId),
+        eq(schemaFieldDefinitions.schemaRevision, input.revision),
+      ))
+      .orderBy(asc(schemaFieldDefinitions.fieldId))
+      .limit(513);
+    const storedConstraints = await this.database.orm.select({ id: schemaFieldConstraints.id })
+      .from(schemaFieldConstraints)
+      .where(and(
+        eq(schemaFieldConstraints.tenantId, tenantId),
+        eq(schemaFieldConstraints.schemaId, input.schemaId),
+        eq(schemaFieldConstraints.schemaRevision, input.revision),
+      ))
+      .limit(1);
+    const storedExpressions = await this.database.orm.select({ id: schemaFieldExpressionReferences.id })
+      .from(schemaFieldExpressionReferences)
+      .where(and(
+        eq(schemaFieldExpressionReferences.tenantId, tenantId),
+        eq(schemaFieldExpressionReferences.schemaId, input.schemaId),
+        eq(schemaFieldExpressionReferences.schemaRevision, input.revision),
+      ))
+      .limit(1);
+    const fields: M05FieldDefinition[] = [];
+    const issues: Array<{ code: string; path: string; fieldId?: string }> = [];
+    if (storedConstraints.length > 0) {
+      issues.push({ code: "M05_SCHEMA_CONSTRAINT_VALIDATION_UNAVAILABLE", path: "constraints" });
+    }
+    if (storedExpressions.length > 0) {
+      issues.push({ code: "M05_SCHEMA_EXPRESSION_VALIDATION_UNAVAILABLE", path: "expressions" });
+    }
+    for (const { fieldId } of rows.slice(0, 512)) {
+      try {
+        const definition = await this.getFieldDefinition({ ...input, fieldId });
+        if (definition) fields.push(definition);
+        else issues.push({ code: "M05_SCHEMA_FIELD_ACCESS_INCOMPLETE", path: "fields" });
+      } catch (error) {
+        if (!(error instanceof M05FieldDefinitionError) && !(error instanceof M05FieldTypeError)) {
+          throw error;
+        }
+        issues.push(toSafeValidationIssue(error));
+      }
+    }
+    if (rows.length > 512) {
+      issues.push({ code: "M05_SCHEMA_FIELD_LIMIT_EXCEEDED", path: "fields" });
+    }
+    return {
+      revision: reference,
+      fields,
+      valid: issues.length === 0 && rows.length <= 512,
+      issues: issues.slice(0, 256),
+    };
+  }
+
+  /**
    * Create a durable field identity inside the caller-owned transaction.
-   * Definitions, drafts, and publication lifecycle remain outside this adapter.
+    * Revision publication lifecycle remains outside this adapter and belongs to M18.
    */
   async createFieldIdentity(
     transaction: ServiceTransaction,
@@ -168,9 +404,8 @@ export class M05Repository {
   }
 
   /**
-   * Create a field snapshot in a draft revision. Reusing an existing stable ID
-   * permits an explicit rename/localization change in a later revision; IDs
-   * themselves remain immutable and are never deleted or reassigned.
+    * Create a field snapshot in a draft revision. Reusing an existing stable ID
+    * permits explicit renames/localization changes; IDs are never reassigned.
    */
   async createFieldDefinition(
     transaction: ServiceTransaction,
@@ -201,6 +436,7 @@ export class M05Repository {
         eq(schemaDefinitionRevisions.schemaId, input.schemaId),
         eq(schemaDefinitionRevisions.revision, input.revision),
       ))
+      .for("update")
       .limit(1);
     if (!revision) throw new TypeError("M05 schema revision is unavailable.");
     if (revision.status !== "draft") throw new TypeError("M05 field definitions can only be added to drafts.");
@@ -284,6 +520,10 @@ function requireTenantId(context: OperationContext): string {
     throw new TypeError("A verified tenant actor is required for M05 persistence.");
   }
   return tenantId;
+}
+
+function toSafeValidationIssue(_error: unknown): { code: string; path: string } {
+  return { code: "M05_FIELD_DEFINITION_INVALID", path: "fields" };
 }
 
 function toSchemaIdentity(row: {

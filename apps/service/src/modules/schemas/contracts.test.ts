@@ -26,6 +26,31 @@ describe("M05 public contracts", () => {
       status: "published",
       version: 1,
     })).toBe(true);
+    expect(Value.Check(publicM05.M05SchemaRevisionSnapshotSchema, {
+      revision: {
+        id: "00000000-0000-4000-8000-000000000003",
+        schemaId: "00000000-0000-4000-8000-000000000001",
+        revision: 1,
+        status: "draft",
+        version: 1,
+      },
+      fields: [],
+      valid: true,
+      issues: [],
+    })).toBe(true);
+    expect(Value.Check(publicM05.M05SchemaRevisionSnapshotSchema, {
+      revision: {
+        id: "00000000-0000-4000-8000-000000000003",
+        schemaId: "00000000-0000-4000-8000-000000000001",
+        revision: 1,
+        status: "draft",
+        version: 1,
+      },
+      fields: [],
+      valid: false,
+      issues: [{ code: "M05_FIELD_DEFINITION_INVALID", path: "fields" }],
+      tenantId: "00000000-0000-4000-8000-000000000002",
+    })).toBe(false);
   });
 
   it("does not export repositories or raw persistence tables", () => {

@@ -12,6 +12,7 @@ import {
   schemaDefinitions,
   schemaDefinitionRevisions,
   schemaFieldIdentities,
+  schemaFieldConstraints,
   tenants,
 } from "../../../persistence/schema.js";
 import { createOperationContext } from "../../../security/operation-context.js";
@@ -320,6 +321,80 @@ describeIfDatabase("M05 repository PostgreSQL integration", () => {
 
     // Schema and field identities intentionally remain durable; the disposable
     // integration database is dropped by afterAll.
+  });
+
+  it("creates an exact draft snapshot atomically without changing its source revision", async () => {
+    const tenantId = randomUUID();
+    const context = createTenantContext("m05-revision-snapshot-test", tenantId);
+    await serviceDatabase.orm.insert(tenants).values({ id: tenantId, name: "M05 revision tenant" });
+    const schemaId = randomUUID();
+    const fieldId = randomUUID();
+    await serviceDatabase.orm.insert(schemaDefinitions).values({
+      id: schemaId,
+      tenantId,
+      namespace: "crm",
+      schemaKey: "revision_snapshot",
+    });
+    await serviceDatabase.orm.insert(schemaDefinitionRevisions).values({ tenantId, schemaId, revision: 1 });
+    await serviceDatabase.transaction(context, (transaction, operationContext) =>
+      repository.createFieldDefinition(transaction, {
+        context: operationContext,
+        schemaId,
+        revision: 1,
+        fieldId,
+        definition: {
+          fieldKey: "display_name",
+          typeKey: "text",
+          typeConfiguration: { nullable: true, maxLength: 80 },
+          required: false,
+          readOnly: false,
+          writeOnce: false,
+          hiddenByDefault: false,
+          localizations: [{ locale: "en", label: "Display name" }],
+        },
+      }),
+    );
+
+    await expect(serviceDatabase.transaction(context, async (transaction, operationContext) => {
+      await repository.createDraftRevision({ transaction, context: operationContext, schemaId, sourceRevision: 1 });
+      throw new Error("force revision creation rollback");
+    })).rejects.toThrow("force revision creation rollback");
+    await expect(repository.getSchemaRevision({ context, schemaId, revision: 2 })).resolves.toBeNull();
+
+    const draft = await serviceDatabase.transaction(context, (transaction, operationContext) =>
+      repository.createDraftRevision({ transaction, context: operationContext, schemaId, sourceRevision: 1 }),
+    );
+    expect(draft).toMatchObject({ schemaId, revision: 2, status: "draft", version: 1 });
+    await expect(repository.getSchemaRevision({ context, schemaId, revision: 1 })).resolves.toMatchObject({
+      status: "draft",
+      revision: 1,
+    });
+    await expect(repository.getSchemaRevision({ context, schemaId, revision: 2 })).resolves.toMatchObject({
+      id: draft.id,
+      status: "draft",
+      revision: 2,
+    });
+    await expect(repository.assembleSchemaRevision({ context, schemaId, revision: 2 })).resolves.toMatchObject({
+      revision: draft,
+      valid: true,
+      issues: [],
+      fields: [{ fieldId, fieldKey: "display_name", localizations: [{ locale: "en", label: "Display name" }] }],
+    });
+    await expect(repository.assembleSchemaRevision({ context, schemaId, revision: 99 })).resolves.toBeNull();
+
+    await serviceDatabase.orm.insert(schemaFieldConstraints).values({
+      tenantId,
+      schemaId,
+      schemaRevision: 2,
+      fieldId,
+      constraintKey: "minimum",
+      constraintKind: "range",
+      configuration: { minimum: 1 },
+    });
+    await expect(repository.assembleSchemaRevision({ context, schemaId, revision: 2 })).resolves.toMatchObject({
+      valid: false,
+      issues: [{ code: "M05_SCHEMA_CONSTRAINT_VALIDATION_UNAVAILABLE", path: "constraints" }],
+    });
   });
 });
 

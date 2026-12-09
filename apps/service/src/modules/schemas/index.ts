@@ -1,9 +1,13 @@
 export {
   M05SchemaIdentitySchema,
   M05SchemaRevisionReferenceSchema,
+  M05SchemaRevisionSnapshotSchema,
+  M05SchemaRevisionValidationIssueSchema,
   type M05SchemaIdentity,
   type M05SchemaOperations,
   type M05SchemaRevisionReference,
+  type M05SchemaRevisionSnapshot,
+  type M05SchemaRevisionValidationIssue,
   type M05TenantOperation,
 } from "./contracts.js";
 export {
