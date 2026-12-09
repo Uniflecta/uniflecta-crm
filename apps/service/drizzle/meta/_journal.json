@@ -169,6 +169,13 @@
       "when": 1796835600000,
       "tag": "0023_m05_field_definition_metadata",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796839200000,
+      "tag": "0024_m09_role_assignment_attribution",
+      "breakpoints": true
     }
   ]
 }

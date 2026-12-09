@@ -146,7 +146,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     )).rowCount).toBe(0);
     expect((await upgradeDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
-    )).rows[0].count).toBe(24);
+    )).rows[0].count).toBe(25);
     // Existing organization rows and CRM references remain valid; hierarchy
     // fields are additive and the legacy territory is preserved as retired.
     expect((await upgradeDatabasePool.query("SELECT status FROM territories WHERE id = $1 AND tenant_id = $2", [legacyTerritoryId, legacyAccountTenantId])).rows[0]?.status).toBe("retired");
@@ -178,7 +178,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const result = await cleanDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(result.rows[0].count).toBe(24);
+    expect(result.rows[0].count).toBe(25);
 
     const requiredTables = [
       "tenants",
@@ -282,7 +282,7 @@ describeIfDatabase("PostgreSQL migrations", () => {
     const migrations = await upgradeDatabasePool.query(
       "SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(migrations.rows[0].count).toBe(24);
+    expect(migrations.rows[0].count).toBe(25);
   });
 
   it("enforces tenant-safe, revision-scoped M05 schema identities and immutable published content", async () => {
@@ -1037,6 +1037,15 @@ describeIfDatabase("PostgreSQL migrations", () => {
         "INSERT INTO role_administration_delegations (tenant_id, delegator_actor_id, delegate_membership_id, scope_type, scope_id, capabilities, effective_from, effective_until) VALUES ($1, $2, $3, 'team', $4, ARRAY['role.assign'], now(), now() + interval '30 days')",
         [tenantA, actorA, membershipB, scopedTeamId],
       );
+      const delegation = await connection.query("SELECT id FROM role_administration_delegations WHERE tenant_id = $1 AND delegate_membership_id = $2 AND scope_type = 'team' AND scope_id = $3 AND status = 'active' ORDER BY created_at DESC LIMIT 1", [tenantA, membershipB, scopedTeamId]);
+      const delegatedRoleId = randomUUID();
+      await connection.query("INSERT INTO authorization_roles (id, tenant_id, role_key, name) VALUES ($1, $2, 'delegated-role', 'Delegated role')", [delegatedRoleId, tenantA]);
+      const delegatedAssignmentId = randomUUID();
+      await connection.query("INSERT INTO membership_role_assignments (id, tenant_id, membership_id, role_id, scope_type, scope_id, granted_by_actor_id, performed_by_actor_id, delegation_id, effective_from, effective_until) VALUES ($1, $2, $3, $4, 'team', $5, $6, $7, $8, now(), now() + interval '10 days')", [delegatedAssignmentId, tenantA, membershipB, delegatedRoleId, scopedTeamId, actorA, actorB, delegation.rows[0].id]);
+      await expectConstraintError("23514", "UPDATE membership_role_assignments SET performed_by_actor_id = $1 WHERE id = $2", [actorA, delegatedAssignmentId]);
+      await connection.query("UPDATE role_administration_delegations SET status = 'revoked', revoked_at = now(), version = version + 1 WHERE id = $1", [delegation.rows[0].id]);
+      const revokedRoleAssignment = await connection.query("SELECT status FROM membership_role_assignments WHERE id = $1", [delegatedAssignmentId]);
+      expect(revokedRoleAssignment.rows[0].status).toBe("revoked");
       await expectConstraintError(
         "23514",
         "INSERT INTO membership_role_assignments (tenant_id, membership_id, role_id) VALUES ($1, $2, $3)",

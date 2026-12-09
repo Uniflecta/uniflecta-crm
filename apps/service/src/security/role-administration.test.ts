@@ -19,11 +19,14 @@ const tenantScope = Object.freeze({ kind: "tenant" as const });
 
 function setup() {
   const guard: RoleAdministrationGuard = {
+    assertRoleAssignable: vi.fn(async () => true),
+    assertSeparationOfDuties: vi.fn(async () => true),
     authorize: vi.fn(async () => ({})),
+    authorizeDelegation: vi.fn(async () => ({})),
     requireStepUp: vi.fn(async () => true),
   };
   const store = {
-    assignRole: vi.fn(async (input) => ({ id: randomUUID(), membershipId: input.targetMembershipId, roleId: input.roleId, scope: input.scope, status: "active" as const, effectiveFrom: input.effectiveFrom.toISOString(), effectiveUntil: input.effectiveUntil?.toISOString() ?? null, version: 1 })),
+    assignRole: vi.fn(async (input) => ({ id: randomUUID(), membershipId: input.targetMembershipId, roleId: input.roleId, scope: input.scope, status: "active" as const, effectiveFrom: input.effectiveFrom.toISOString(), effectiveUntil: input.effectiveUntil?.toISOString() ?? null, grantedByActorId: actorId, performedByActorId: actorId, delegationId: null, version: 1 })),
     revokeRole: vi.fn(async () => undefined),
     createDelegation: vi.fn(async (input) => ({ id: randomUUID(), delegateMembershipId: input.delegateMembershipId, scope: input.scope, capabilities: input.capabilities, status: "active" as const, effectiveFrom: input.effectiveFrom.toISOString(), effectiveUntil: input.effectiveUntil.toISOString(), version: 1 })),
     revokeDelegation: vi.fn(async () => undefined),
@@ -63,6 +66,24 @@ describe("RoleAdministrationService", () => {
     await service.revokeDelegation(context, delegation.id, delegation.version);
     expect(store.createDelegation).toHaveBeenCalledOnce();
     expect(store.revokeDelegation).toHaveBeenCalledWith(expect.objectContaining({ delegationId: delegation.id, version: 1 }));
+  });
+
+  it("rejects a delegation whose expiry exceeds the maximum from now even if it starts in the future", async () => {
+    const { store, service } = setup();
+    await expect(service.createDelegation(context, {
+      delegateMembershipId: randomUUID(), scope: tenantScope, capabilities: ["role.assign"],
+      effectiveFrom: new Date("2026-12-20T12:00:00.000Z"), effectiveUntil: new Date("2027-03-20T12:00:00.000Z"),
+    })).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    expect(store.createDelegation).not.toHaveBeenCalled();
+  });
+
+  it("requires concrete protected-role and separation-of-duties guard methods", () => {
+    const guard = { authorize: vi.fn(), authorizeDelegation: vi.fn(), requireStepUp: vi.fn() };
+    expect(() => new RoleAdministrationService(setup().store, guard as never, () => now)).toThrow(RoleAdministrationError);
+  });
+
+  it("exposes a stable step-up-required error code", () => {
+    expect(new RoleAdministrationError("STEP_UP_REQUIRED").code).toBe("STEP_UP_REQUIRED");
   });
 
   it("maps unexpected store or authority errors to dependency failure and rejects missing dependencies", async () => {
