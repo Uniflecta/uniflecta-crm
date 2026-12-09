@@ -52,3 +52,13 @@ export {
   type M05FieldTypeKey,
   type M05SupportedFieldTypeKey,
 } from "./type-system.js";
+export {
+  M05ValueValidationError,
+  M05ValueValidationIssueSchema,
+  M05ValueValidationResultSchema,
+  validateM05Values,
+  type M05ValidateValuesInput,
+  type M05ValueValidationContext,
+  type M05ValueValidationIssue,
+  type M05ValueValidationResult,
+} from "./value-validation.js";
