@@ -1,6 +1,6 @@
 /** Stable permission catalog and deterministic role/permission-set composition (M09). */
 
-export type PermissionOwner = "M01" | "M02" | "M04" | "M09" | "M18";
+export type PermissionOwner = "M01" | "M02" | "M04" | "M05" | "M09" | "M18";
 export type PermissionScopeKind = "tenant" | "organization" | "resource";
 
 export interface PermissionDefinition {
@@ -25,6 +25,14 @@ export const PERMISSION_CATALOG: readonly PermissionDefinition[] = Object.freeze
   ]),
   ...["read", "write"].map((verb) => ({
     key: `objects:${verb}`, owner: "M04" as const, resourceType: "object", action: verb, supportedScopes: tenantOrganizationOrResource,
+  })),
+  ...[
+    ["schemas:read", "schema", "read"], ["schemas:manage", "schema", "manage"],
+    ["fields:read", "schema_field", "read"], ["fields:write", "schema_field", "write"],
+    ["fields:export", "schema_field", "export"], ["fields:choices", "schema_field", "choices"],
+    ["fields:validate", "schema_field", "validate"], ["fields:compute", "schema_field", "compute"],
+  ].map(([key, resourceType, action]) => ({
+    key: key!, owner: "M05" as const, resourceType: resourceType!, action: action!, supportedScopes: tenantOrganizationOrResource,
   })),
   { key: "relationships:read", owner: "M01", resourceType: "relationship", action: "read", supportedScopes: tenantOrganizationOrResource },
   { key: "relationships:write", owner: "M01", resourceType: "relationship", action: "write", supportedScopes: tenantOrganizationOrResource },

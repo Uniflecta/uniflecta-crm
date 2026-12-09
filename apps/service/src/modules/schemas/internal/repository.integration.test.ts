@@ -15,6 +15,7 @@ import {
   tenants,
 } from "../../../persistence/schema.js";
 import { createOperationContext } from "../../../security/operation-context.js";
+import type { AuthorizationPolicy } from "../../../security/authorization.js";
 import { M05Repository } from "./repository.js";
 
 const databaseUrl = process.env.MIGRATION_TEST_DATABASE_URL;
@@ -56,7 +57,11 @@ describeIfDatabase("M05 repository PostgreSQL integration", () => {
       oidc: null,
     };
     serviceDatabase = createDatabase(config);
-    repository = new M05Repository(serviceDatabase);
+    const allowM05TestOperations: AuthorizationPolicy = {
+      isAllowed: async (_actor, action) =>
+        action.startsWith("schemas:") || action.startsWith("fields:"),
+    };
+    repository = new M05Repository(serviceDatabase, allowM05TestOperations);
   }, 30_000);
 
   afterAll(async () => {
@@ -157,6 +162,69 @@ describeIfDatabase("M05 repository PostgreSQL integration", () => {
 
     // Field identities are intentionally durable and cannot be deleted. This
     // entire disposable database is dropped by afterAll, so leave its rows intact.
+  });
+
+  it("authorizes before disclosing schema metadata and fails closed on policy outages", async () => {
+    const tenantId = randomUUID();
+    const context = createTenantContext("m05-authorization-test", tenantId);
+    await serviceDatabase.orm.insert(tenants).values({ id: tenantId, name: "M05 authorization tenant" });
+    const schemaId = randomUUID();
+    await serviceDatabase.orm.insert(schemaDefinitions).values({
+      id: schemaId,
+      tenantId,
+      namespace: "private",
+      schemaKey: "restricted",
+    });
+    const policyCalls: Array<{ actorId: string; action: string; tenantId?: string }> = [];
+    const deniedRepository = new M05Repository(serviceDatabase, {
+      isAllowed: async (actor, action, resource) => {
+        policyCalls.push({ actorId: actor.actorId, action, tenantId: resource?.tenantId });
+        return false;
+      },
+    });
+
+    await expect(deniedRepository.getSchemaIdentity({ context, schemaId })).resolves.toBeNull();
+    expect(policyCalls).toEqual([{
+      actorId: context.actor!.actorId,
+      action: "schemas:read",
+      tenantId,
+    }]);
+
+    const unavailableRepository = new M05Repository(serviceDatabase, {
+      isAllowed: async () => { throw new Error("private policy implementation detail"); },
+    });
+    await expect(unavailableRepository.getSchemaIdentity({ context, schemaId })).rejects.toMatchObject({
+      statusCode: 503,
+      code: "DEPENDENCY_UNAVAILABLE",
+      message: "The request could not be completed.",
+    });
+
+    await serviceDatabase.orm.delete(schemaDefinitions).where(eq(schemaDefinitions.tenantId, tenantId));
+    await serviceDatabase.orm.delete(tenants).where(eq(tenants.id, tenantId));
+  });
+
+  it("denies schema administration before creating a field identity", async () => {
+    const tenantId = randomUUID();
+    const context = createTenantContext("m05-admin-authorization-test", tenantId);
+    await serviceDatabase.orm.insert(tenants).values({ id: tenantId, name: "M05 admin authorization tenant" });
+    const schemaId = randomUUID();
+    await serviceDatabase.orm.insert(schemaDefinitions).values({
+      id: schemaId,
+      tenantId,
+      namespace: "private",
+      schemaKey: "restricted_admin",
+    });
+    const deniedRepository = new M05Repository(serviceDatabase, { isAllowed: async () => false });
+
+    await expect(serviceDatabase.transaction(context, (transaction, operationContext) =>
+      deniedRepository.createFieldIdentity(transaction, {
+        context: operationContext,
+        schemaId,
+        fieldId: randomUUID(),
+      }),
+    )).rejects.toMatchObject({ statusCode: 403, code: "FORBIDDEN" });
+    await serviceDatabase.orm.delete(schemaDefinitions).where(eq(schemaDefinitions.tenantId, tenantId));
+    await serviceDatabase.orm.delete(tenants).where(eq(tenants.id, tenantId));
   });
 });
 

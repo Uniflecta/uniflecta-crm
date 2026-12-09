@@ -53,6 +53,11 @@ describe("M09 role and permission-set composition", () => {
       .toBe(true);
     expect(PERMISSION_CATALOG.find((permission) => permission.key === "administration:organization.manage")?.owner)
       .toBe("M09");
+    expect(PERMISSION_CATALOG.filter((permission) => permission.owner === "M05").map((permission) => permission.key))
+      .toEqual([
+        "schemas:read", "schemas:manage", "fields:read", "fields:write", "fields:export",
+        "fields:choices", "fields:validate", "fields:compute",
+      ]);
   });
 
   it("composes reusable sets and inheritance deterministically with deny precedence", () => {

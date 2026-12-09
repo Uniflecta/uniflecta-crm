@@ -7,6 +7,12 @@ import {
   schemaFieldIdentities,
 } from "../../../persistence/schema.js";
 import type { OperationContext } from "../../../security/operation-context.js";
+import {
+  AuthorizationDeniedError,
+  denyAllAuthorization,
+  requireM05Authorization,
+  type AuthorizationPolicy,
+} from "../../../security/authorization.js";
 import type {
   M05SchemaIdentity,
   M05SchemaRevisionReference,
@@ -14,13 +20,17 @@ import type {
 
 /** Private M05 persistence adapter. All tenant scope is derived from verified context. */
 export class M05Repository {
-  constructor(private readonly database: Pick<ServiceDatabase, "orm">) {}
+  constructor(
+    private readonly database: Pick<ServiceDatabase, "orm">,
+    private readonly authorization: AuthorizationPolicy = denyAllAuthorization,
+  ) {}
 
   async getSchemaIdentity(input: {
     readonly context: OperationContext;
     readonly schemaId: string;
   }): Promise<M05SchemaIdentity | null> {
     const tenantId = requireTenantId(input.context);
+    if (!await mayReadSchema(input.context, this.authorization, input.schemaId)) return null;
     const [row] = await this.database.orm
       .select({
         id: schemaDefinitions.id,
@@ -45,6 +55,7 @@ export class M05Repository {
     readonly revision: number;
   }): Promise<M05SchemaRevisionReference | null> {
     const tenantId = requireTenantId(input.context);
+    if (!await mayReadSchema(input.context, this.authorization, input.schemaId)) return null;
     const [row] = await this.database.orm
       .select({
         id: schemaDefinitionRevisions.id,
@@ -77,6 +88,13 @@ export class M05Repository {
     },
   ): Promise<void> {
     const tenantId = requireTenantId(input.context);
+    await requireM05Authorization(
+      requireActor(input.context),
+      this.authorization,
+      "schemas:manage",
+      "schema",
+      { resourceId: input.schemaId },
+    );
     try {
       await transaction.insert(schemaFieldIdentities).values({
         id: input.fieldId,
@@ -87,6 +105,34 @@ export class M05Repository {
       throw classifyPostgresWriteError(error) ?? error;
     }
   }
+}
+
+async function mayReadSchema(
+  context: OperationContext,
+  authorization: AuthorizationPolicy,
+  schemaId: string,
+): Promise<boolean> {
+  try {
+    await requireM05Authorization(
+      requireActor(context),
+      authorization,
+      "schemas:read",
+      "schema",
+      { resourceId: schemaId },
+    );
+    return true;
+  } catch (error) {
+    if (error instanceof AuthorizationDeniedError) return false;
+    throw error;
+  }
+}
+
+function requireActor(context: OperationContext) {
+  const actor = context.actor;
+  if (!actor || actor.contractVersion !== "m09.v1" || !actor.tenantId || !actor.actorId || !actor.membershipId) {
+    throw new TypeError("A verified tenant actor is required for M05 authorization.");
+  }
+  return actor;
 }
 
 function requireTenantId(context: OperationContext): string {

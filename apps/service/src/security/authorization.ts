@@ -1,5 +1,11 @@
 import type { ActorContext } from "./identity-types.js";
-import { createM09SecurityError, type InternalSecurityReason } from "./contracts.js";
+import {
+  createM09SecurityError,
+  FieldDecisionSchema,
+  type FieldDecision,
+  type InternalSecurityReason,
+} from "./contracts.js";
+import { Value } from "typebox/value";
 
 export type AuthorizationAction =
   | "contacts:create"
@@ -45,7 +51,15 @@ export type AuthorizationAction =
   | "administration:role.manage"
   | "administration:permission.manage"
   | "administration:governance.act"
-  | "administration:operations.command";
+  | "administration:operations.command"
+  | "schemas:read"
+  | "schemas:manage"
+  | "fields:read"
+  | "fields:write"
+  | "fields:export"
+  | "fields:choices"
+  | "fields:validate"
+  | "fields:compute";
 
 export type M02AuthorizationResourceType =
   | "lead"
@@ -55,6 +69,16 @@ export type M02AuthorizationResourceType =
   | "quote"
   | "assignment"
   | "forecast";
+
+export type M05AuthorizationAction =
+  | "schemas:read"
+  | "schemas:manage"
+  | "fields:read"
+  | "fields:write"
+  | "fields:export"
+  | "fields:choices"
+  | "fields:validate"
+  | "fields:compute";
 
 export type AuthorizationAttributeValue =
   | string
@@ -69,6 +93,8 @@ export interface AuthorizationResource {
     | "account"
     | "relationship"
     | "administration"
+    | "schema"
+    | "schema_field"
     | M02AuthorizationResourceType;
   readonly recordId?: string;
   readonly fieldName?: string;
@@ -84,6 +110,12 @@ export interface AuthorizationPolicy {
     action: AuthorizationAction,
     resource?: AuthorizationResource,
   ): Promise<boolean>;
+  /** Optional M09 field-level decision contract; missing configuration fails closed. */
+  decideField?(actor: ActorContext, input: {
+    readonly operation: FieldDecision["operation"];
+    readonly field: string;
+    readonly resource: AuthorizationResource;
+  }): Promise<unknown>;
 }
 
 export class AuthorizationDeniedError extends Error {
@@ -162,6 +194,77 @@ export async function requireM02Authorization(
     action,
     createM02AuthorizationResource(actor, objectType, details),
   );
+}
+
+/** Construct an M05 resource using only tenant authority from the verified actor. */
+export function createM05AuthorizationResource(
+  actor: ActorContext,
+  objectType: "schema" | "schema_field",
+  details: { readonly resourceId?: string; readonly fieldName?: string } = {},
+): AuthorizationResource {
+  return Object.freeze({
+    objectType,
+    tenantId: actor.tenantId,
+    ...(details.resourceId === undefined ? {} : { recordId: details.resourceId }),
+    ...(details.fieldName === undefined ? {} : { fieldName: details.fieldName }),
+  });
+}
+
+/** M05's owning operation must call this before metadata, values, or diagnostics are read. */
+export async function requireM05Authorization(
+  actor: ActorContext,
+  policy: AuthorizationPolicy,
+  action: M05AuthorizationAction,
+  objectType: "schema" | "schema_field",
+  details: { readonly resourceId?: string; readonly fieldName?: string } = {},
+): Promise<void> {
+  await requireAuthorization(
+    actor,
+    policy,
+    action,
+    createM05AuthorizationResource(actor, objectType, details),
+  );
+}
+
+/**
+ * Resolve one M09 field decision before inspecting values or constructing output.
+ * Callers must omit masked fields or apply the M09-approved mask before serialization.
+ */
+export async function decideM05FieldAccess(
+  actor: ActorContext,
+  policy: AuthorizationPolicy,
+  input: {
+    readonly operation: FieldDecision["operation"];
+    readonly fieldId: string;
+    readonly schemaId: string;
+  },
+): Promise<FieldDecision> {
+  if (!policy.decideField) throw createM09SecurityError("dependency_unavailable");
+  const resource = createM05AuthorizationResource(actor, "schema_field", {
+    resourceId: input.fieldId,
+    fieldName: input.fieldId,
+  });
+  let decision: unknown;
+  try {
+    decision = await policy.decideField(actor, {
+      operation: input.operation,
+      field: input.fieldId,
+      resource: Object.freeze({ ...resource, attributes: Object.freeze({ schemaId: input.schemaId }) }),
+    });
+  } catch {
+    throw createM09SecurityError("dependency_unavailable");
+  }
+  if (!Value.Check(FieldDecisionSchema, decision) ||
+      decision.contractVersion !== "m09.v1" ||
+      decision.field !== input.fieldId ||
+      decision.operation !== input.operation) {
+    throw createM09SecurityError("dependency_unavailable");
+  }
+  if (decision.effect === "deny" ||
+      (input.operation === "write" && decision.effect !== "allow")) {
+    throw new AuthorizationDeniedError();
+  }
+  return decision;
 }
 
 /**
