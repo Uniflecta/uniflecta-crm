@@ -11,6 +11,13 @@ import {
 } from "./field-definitions.js";
 import { M05FieldTypeError, normalizeM05FieldValue, type M05CanonicalValue } from "./type-system.js";
 import { validateM05FieldConstraints } from "./constraints.js";
+import {
+  configuredChoiceIds,
+  isM05ChoiceValueAllowed,
+  M05RuleDependencyUnavailableError,
+  validateM05ExpressionRule,
+  type M05ExpressionRuleOperations,
+} from "./rules.js";
 
 const MAX_PAYLOAD_FIELDS = 512;
 const MAX_ISSUES = 128;
@@ -58,6 +65,10 @@ export interface M05ValidateValuesInput {
   readonly values: unknown;
   /** IDs currently set on the record, from the authorized M04 record snapshot. */
   readonly previouslySetFieldIds?: ReadonlySet<string>;
+  /** Existing values from the authorized M04 record snapshot, keyed by stable field ID. */
+  readonly recordValues?: Readonly<Record<string, unknown>>;
+  /** M08-owned execution adapter; required only by definitions that contain rules. */
+  readonly rules?: M05ExpressionRuleOperations;
 }
 
 export class M05ValueValidationError extends Error {
@@ -111,9 +122,10 @@ export async function validateM05Values(input: M05ValidateValuesInput): Promise<
   // Authorize every supplied field, and every create-time field whose required/default
   // semantics may produce a field-specific result, before reading any candidate value.
   const authorizedFields = new Set<string>();
+  const expressionDependencyIds = new Set<string>();
   for (const field of fields) {
     const needsCreateInspection = operation === "create" && !field.deprecated &&
-      (field.required || Object.hasOwn(field, "defaultValue"));
+      (field.required || Object.hasOwn(field, "defaultValue") || field.requiredRule !== undefined);
     if (!supplied.has(field.fieldKey) && !needsCreateInspection) continue;
     await decideM05FieldAccess(actor, policy, {
       operation: "write",
@@ -121,6 +133,30 @@ export async function validateM05Values(input: M05ValidateValuesInput): Promise<
       schemaId,
     });
     authorizedFields.add(field.fieldId);
+  }
+  const hasRules = fields.some((field) => field.choiceRule || field.requiredRule);
+  if (hasRules) {
+    await requireM05Authorization(actor, policy, "fields:compute", "schema", { resourceId: schemaId });
+    for (const field of fields) {
+      for (const rule of [field.choiceRule, field.requiredRule]) {
+        for (const dependencyId of rule?.dependencies ?? []) expressionDependencyIds.add(dependencyId.toLowerCase());
+      }
+    }
+    const definitionsById = new Map(fields.map((field) => [field.fieldId.toLowerCase(), field]));
+    const recordValues = input.recordValues ?? {};
+    if (!isPlainDataRecord(recordValues)) throw new M05RuleDependencyUnavailableError();
+    for (const dependencyId of expressionDependencyIds) {
+      const dependency = definitionsById.get(dependencyId);
+      if (!dependency || dependency.deprecated) throw new M05RuleDependencyUnavailableError();
+      const property = Object.getOwnPropertyDescriptor(recordValues, dependency.fieldId);
+      if (property && !Object.hasOwn(property, "value")) throw new M05RuleDependencyUnavailableError();
+      const decision = await decideM05FieldAccess(actor, policy, {
+        operation: "read",
+        fieldId: dependency.fieldId,
+        schemaId,
+      });
+      if (decision.effect !== "allow") throw new M05RuleDependencyUnavailableError();
+    }
   }
 
   const issues: M05ValueValidationIssue[] = [];
@@ -146,7 +182,7 @@ export async function validateM05Values(input: M05ValidateValuesInput): Promise<
           } catch {
             issues.push(valueIssue(field, "value.invalid", "The field value is invalid."));
           }
-        } else if (field.required) {
+        } else if (field.required && !field.requiredRule) {
           issues.push(valueIssue(field, "field.required", "A value is required for this field.", "M05_FIELD_REQUIRED"));
         }
       }
@@ -188,8 +224,132 @@ export async function validateM05Values(input: M05ValidateValuesInput): Promise<
     }
   }
 
+  if (hasRules && input.rules) {
+    const fieldIds = new Map(fields.map((field) => [field.fieldId.toLowerCase(), field]));
+    const projection: Record<string, M05CanonicalValue> = {};
+    for (const dependencyId of expressionDependencyIds) {
+      const dependency = fieldIds.get(dependencyId);
+      if (!dependency) throw new M05RuleDependencyUnavailableError();
+      const candidate = Object.hasOwn(normalized, dependency.fieldId)
+        ? normalized[dependency.fieldId]
+        : Object.getOwnPropertyDescriptor(input.recordValues ?? {}, dependency.fieldId)?.value;
+      if (candidate === undefined) continue;
+      try {
+        projection[dependency.fieldId] = normalizeM05FieldValue(
+          dependency.typeKey,
+          dependency.typeConfiguration,
+          candidate,
+        );
+      } catch {
+        throw new M05RuleDependencyUnavailableError();
+      }
+    }
+    const evaluationContext = Object.freeze({ ...projection });
+    for (const field of fields) {
+      if (issues.length >= MAX_ISSUES) break;
+      const currentValue = normalized[field.fieldId] ?? input.recordValues?.[field.fieldId];
+      if (field.requiredRule && currentValue === undefined) {
+        const required = await evaluateRequiredRule(input, field, projectRuleProjection(field.requiredRule!.dependencies, evaluationContext));
+        if (required) issues.push(valueIssue(field, "field.conditionally_required", "A value is required for this field.", "M05_FIELD_REQUIRED"));
+      }
+      if (field.choiceRule && currentValue !== undefined) {
+        const allowed = await evaluateDynamicChoices(input, field, projectRuleProjection(field.choiceRule!.dependencies, evaluationContext));
+        let canonicalCurrent: M05CanonicalValue;
+        try {
+          canonicalCurrent = normalizeM05FieldValue(field.typeKey, field.typeConfiguration, currentValue);
+        } catch { throw new M05RuleDependencyUnavailableError(); }
+        if (!isM05ChoiceValueAllowed(field, canonicalCurrent, allowed)) {
+          issues.push(valueIssue(field, "choice.not_permitted", "The selected value is not available."));
+        }
+      }
+    }
+  } else if (hasRules) {
+    throw new M05RuleDependencyUnavailableError();
+  }
+
   if (issues.length > 0) return result(schema, issues.slice(0, MAX_ISSUES));
   return result(schema, [], normalized);
+}
+
+function projectRuleProjection(
+  dependencyIds: readonly string[],
+  projection: Readonly<Record<string, M05CanonicalValue>>,
+): Readonly<Record<string, M05CanonicalValue>> {
+  const scoped: Record<string, M05CanonicalValue> = {};
+  for (const dependencyId of dependencyIds) {
+    const key = dependencyId.toLowerCase();
+    const fieldId = Object.keys(projection).find((candidate) => candidate.toLowerCase() === key);
+    if (fieldId !== undefined) scoped[fieldId] = projection[fieldId]!;
+  }
+  return Object.freeze(scoped);
+}
+
+function isPlainDataRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+async function evaluateRequiredRule(
+  input: M05ValidateValuesInput,
+  field: M05FieldDefinition,
+  projection: Readonly<Record<string, M05CanonicalValue>>,
+): Promise<boolean> {
+  const rule = field.requiredRule!;
+  await validateM05ExpressionRule({
+    context: input.context,
+    definition: rule.definition,
+    expectedResult: "boolean",
+    schemaId: input.schemaId,
+    schemaRevisionId: input.schema.revision.id,
+    schemaRevision: input.revision,
+    fieldId: field.fieldId,
+    dependencyFieldIds: rule.dependencies,
+  }, input.rules);
+  try {
+    return await input.rules!.evaluateBoolean({
+      context: input.context,
+      definition: rule.definition,
+      projection,
+      schemaId: input.schemaId,
+      schemaRevisionId: input.schema.revision.id,
+      schemaRevision: input.revision,
+    });
+  } catch { throw new M05RuleDependencyUnavailableError(); }
+}
+
+async function evaluateDynamicChoices(
+  input: M05ValidateValuesInput,
+  field: M05FieldDefinition,
+  projection: Readonly<Record<string, M05CanonicalValue>>,
+): Promise<readonly string[]> {
+  const rule = field.choiceRule!;
+  await validateM05ExpressionRule({
+    context: input.context,
+    definition: rule.definition,
+    expectedResult: "choice_ids",
+    schemaId: input.schemaId,
+    schemaRevisionId: input.schema.revision.id,
+    schemaRevision: input.revision,
+    fieldId: field.fieldId,
+    dependencyFieldIds: rule.dependencies,
+  }, input.rules);
+  try {
+    const options = await input.rules!.evaluateChoiceIds({
+      context: input.context,
+      definition: rule.definition,
+      projection,
+      schemaId: input.schemaId,
+      schemaRevisionId: input.schema.revision.id,
+      schemaRevision: input.revision,
+    });
+    const configured = configuredChoiceIds(field);
+    if (!Array.isArray(options) || options.length > 256 ||
+        options.some((option) => typeof option !== "string" || !configured.includes(option)) ||
+        new Set(options).size !== options.length) throw new M05RuleDependencyUnavailableError();
+    const selected = new Set(options);
+    return configured.filter((option) => selected.has(option));
+  } catch { throw new M05RuleDependencyUnavailableError(); }
 }
 
 function appendConstraintIssues(

@@ -1,5 +1,6 @@
 import { Type, type Static } from "@fastify/type-provider-typebox";
 import { Value } from "typebox/value";
+import { M08RevisionReferenceSchema } from "../expression-engine/contracts.js";
 import {
   M05FieldConstraintsInputSchema,
   normalizeM05FieldConstraints,
@@ -28,6 +29,12 @@ const displayFormatSchema = Type.Record(
   { maxProperties: 16 },
 );
 
+const expressionRuleInputSchema = Type.Object({
+  version: Type.Literal(1),
+  definition: M08RevisionReferenceSchema,
+  dependencies: Type.Array(Type.String({ format: "uuid" }), { maxItems: 32 }),
+}, { additionalProperties: false });
+
 export const M05FieldLocalizationInputSchema = Type.Object(
   {
     locale: localeSchema,
@@ -46,6 +53,8 @@ export const M05FieldDefinitionInputSchema = Type.Object(
     typeConfiguration: Type.Record(Type.String(), Type.Unknown()),
     required: Type.Boolean(),
     constraints: Type.Optional(M05FieldConstraintsInputSchema),
+    choiceRule: Type.Optional(expressionRuleInputSchema),
+    requiredRule: Type.Optional(expressionRuleInputSchema),
     readOnly: Type.Boolean(),
     writeOnce: Type.Boolean(),
     hiddenByDefault: Type.Boolean(),
@@ -79,6 +88,8 @@ export const M05FieldDefinitionSchema = Type.Object(
     typeConfiguration: Type.Record(Type.String(), Type.Unknown()),
     required: Type.Boolean(),
     constraints: M05FieldConstraintsInputSchema,
+    choiceRule: Type.Optional(expressionRuleInputSchema),
+    requiredRule: Type.Optional(expressionRuleInputSchema),
     nullable: Type.Boolean(),
     readOnly: Type.Boolean(),
     writeOnce: Type.Boolean(),
@@ -144,6 +155,8 @@ export function normalizeM05FieldDefinition(
   readonly typeKey: M05SupportedFieldTypeKey;
   readonly typeConfiguration: M05CanonicalConfiguration;
   readonly constraints: readonly M05FieldConstraint[];
+  readonly choiceRule?: Static<typeof expressionRuleInputSchema>;
+  readonly requiredRule?: Static<typeof expressionRuleInputSchema>;
   readonly nullable: boolean;
   readonly defaultValue?: M05CanonicalValue;
   readonly localizations: M05FieldLocalization[];
@@ -189,12 +202,19 @@ export function normalizeM05FieldDefinition(
   if (Object.hasOwn(definition, "defaultValue") && validateDefaultConstraints(defaultValue, constraints)) {
     throw new M05FieldDefinitionError("M05_FIELD_DEFINITION_INVALID", "defaultValue");
   }
+  const choiceRule = definition.choiceRule === undefined ? undefined : normalizeRuleReference(definition.choiceRule);
+  const requiredRule = definition.requiredRule === undefined ? undefined : normalizeRuleReference(definition.requiredRule);
+  if ((choiceRule || requiredRule) && !["enumeration", "single_select", "multi_select"].includes(definition.typeKey)) {
+    throw new M05FieldDefinitionError("M05_FIELD_DEFINITION_INVALID", "rules");
+  }
   const normalized = {
     fieldKey: definition.fieldKey,
     typeKey: definition.typeKey as M05SupportedFieldTypeKey,
     typeConfiguration,
     required: definition.required,
     constraints,
+    ...(choiceRule ? { choiceRule } : {}),
+    ...(requiredRule ? { requiredRule } : {}),
     nullable,
     readOnly: definition.readOnly,
     writeOnce: definition.writeOnce,
@@ -261,6 +281,8 @@ export function createM05DefinitionMetadata(
     hiddenByDefault: definition.hiddenByDefault,
     deprecated: definition.deprecated ?? false,
     protected: false,
+    ...(definition.choiceRule ? { choiceRule: definition.choiceRule } : {}),
+    ...(definition.requiredRule ? { requiredRule: definition.requiredRule } : {}),
     ...(Object.hasOwn(definition, "defaultValue") ? { defaultValue: definition.defaultValue } : {}),
   });
 }
@@ -276,6 +298,8 @@ export function normalizeM05FieldDefinitionView(input: {
   readonly definitionMetadata: unknown;
   readonly localizations: readonly unknown[];
   readonly constraints?: readonly unknown[];
+  readonly choiceRule?: unknown;
+  readonly requiredRule?: unknown;
 }): M05FieldDefinition {
   const metadata = requireMetadata(input.definitionMetadata);
   const normalized = normalizeM05FieldDefinition({
@@ -284,6 +308,8 @@ export function normalizeM05FieldDefinitionView(input: {
     typeConfiguration: input.typeConfiguration,
     required: metadata.required,
     constraints: input.constraints ?? metadata.constraints ?? [],
+    ...(metadata.choiceRule === undefined ? {} : { choiceRule: metadata.choiceRule }),
+    ...(metadata.requiredRule === undefined ? {} : { requiredRule: metadata.requiredRule }),
     readOnly: metadata.readOnly,
     writeOnce: metadata.writeOnce,
     hiddenByDefault: metadata.hiddenByDefault,
@@ -383,11 +409,27 @@ function requireMetadata(value: unknown): Record<string, unknown> {
   const metadata = value as Record<string, unknown>;
   const keys = ["required", "nullable", "readOnly", "writeOnce", "hiddenByDefault", "deprecated", "protected"];
   if (keys.some((key) => typeof metadata[key] !== "boolean") ||
-      Object.keys(metadata).some((key) => ![...keys, "defaultValue", "constraints"].includes(key)) ||
+      Object.keys(metadata).some((key) => ![...keys, "defaultValue", "constraints", "choiceRule", "requiredRule"].includes(key)) ||
       (metadata.constraints !== undefined && !Value.Check(M05FieldConstraintsInputSchema, metadata.constraints))) {
     throw new M05FieldDefinitionError("M05_FIELD_DEFINITION_INVALID", "metadata");
   }
   return metadata;
+}
+
+function normalizeRuleReference(value: unknown): Static<typeof expressionRuleInputSchema> {
+  if (!Value.Check(expressionRuleInputSchema, value)) {
+    throw new M05FieldDefinitionError("M05_FIELD_DEFINITION_INVALID", "rules");
+  }
+  const rule = value as Static<typeof expressionRuleInputSchema>;
+  const dependencies = rule.dependencies.map((id) => id.toLowerCase());
+  if (new Set(dependencies).size !== dependencies.length) {
+    throw new M05FieldDefinitionError("M05_FIELD_DEFINITION_INVALID", "rules");
+  }
+  return Object.freeze({
+    version: 1,
+    definition: Object.freeze({ ...rule.definition }),
+    dependencies: Object.freeze([...dependencies].sort()),
+  }) as Static<typeof expressionRuleInputSchema>;
 }
 
 function isWellFormedUnicode(value: string): boolean {

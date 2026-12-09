@@ -72,3 +72,18 @@ export {
   type M05ValueValidationIssue,
   type M05ValueValidationResult,
 } from "./value-validation.js";
+export {
+  M05ChoiceResolutionSchema,
+  M05ExpressionRuleSchema,
+  M05RuleDependencyUnavailableError,
+  configuredChoiceIds,
+  isM05ChoiceValueAllowed,
+  normalizeM05ExpressionRule,
+  resolveM05FieldChoices,
+  validateM05ExpressionRule,
+  validateM05SchemaRules,
+  type M05ChoiceResolution,
+  type M05ExpressionRule,
+  type M05ExpressionRuleOperations,
+  type M05RuleResultType,
+} from "./rules.js";
