@@ -277,6 +277,10 @@ export class MembershipAdministrationService {
     validateVersion(version);
     const target = await this.call(() => this.store.findMembership(actor.tenantId, membershipId));
     if (!target) throw new MembershipAdministrationError("NOT_FOUND");
+    if (to === "active" && (target.effectiveUntil !== null && Date.parse(target.effectiveUntil) <= this.clock().getTime() ||
+      target.membershipType === "guest" && (!target.guestExpiresAt || Date.parse(target.guestExpiresAt) <= this.clock().getTime()))) {
+      throw new MembershipAdministrationError("INVALID_TRANSITION");
+    }
     await this.authorize(context, action, target.actorId);
     await this.call(() => this.store.transitionMembership({ context, membershipId, version, to, event: this.event(to === "active" ? "m09.membership.reactivated" : "m09.membership.suspended", target.actorId) }));
   }
@@ -350,20 +354,31 @@ export class DatabaseMembershipAdministrationStore {
       if (input.event.subjectId !== current.actorId) throw new MembershipAdministrationError("INVALID_REQUEST");
       if (current.version !== input.version) throw new MembershipAdministrationError("VERSION_CONFLICT");
       if (current.membershipType === "guest" && input.guestExpiresAt) {
+        const invalidGuestScopeBounds = [
+          sql`${guestMembershipScopes.effectiveFrom} < ${input.effectiveFrom}`,
+          sql`${guestMembershipScopes.effectiveFrom} >= ${input.guestExpiresAt}`,
+          or(isNull(guestMembershipScopes.effectiveUntil), gt(guestMembershipScopes.effectiveUntil, input.guestExpiresAt))!,
+          ...(input.effectiveUntil ? [or(
+            sql`${guestMembershipScopes.effectiveFrom} >= ${input.effectiveUntil}`,
+            isNull(guestMembershipScopes.effectiveUntil),
+            gt(guestMembershipScopes.effectiveUntil, input.effectiveUntil),
+          )!] : []),
+        ];
         await tx.update(guestMembershipScopes).set({ status: "revoked", version: sql`${guestMembershipScopes.version} + 1`, updatedAt: new Date() })
           .where(and(eq(guestMembershipScopes.tenantId, tenantId), eq(guestMembershipScopes.membershipId, input.membershipId), eq(guestMembershipScopes.status, "active"),
-            or(
-              sql`${guestMembershipScopes.effectiveFrom} < ${input.effectiveFrom}`,
-              gt(guestMembershipScopes.effectiveUntil, input.guestExpiresAt),
-              ...(input.effectiveUntil ? [or(isNull(guestMembershipScopes.effectiveUntil), gt(guestMembershipScopes.effectiveUntil, input.effectiveUntil))!] : []),
-            )));
+            or(...invalidGuestScopeBounds)));
       }
+      const invalidAssignmentBounds = [
+        sql`${membershipOrganizationAssignments.effectiveFrom} < ${input.effectiveFrom}`,
+        ...(input.effectiveUntil ? [or(
+          sql`${membershipOrganizationAssignments.effectiveFrom} >= ${input.effectiveUntil}`,
+          isNull(membershipOrganizationAssignments.effectiveUntil),
+          gt(membershipOrganizationAssignments.effectiveUntil, input.effectiveUntil),
+        )!] : []),
+      ];
       await tx.update(membershipOrganizationAssignments).set({ status: "revoked", version: sql`${membershipOrganizationAssignments.version} + 1`, updatedAt: new Date() })
         .where(and(eq(membershipOrganizationAssignments.tenantId, tenantId), eq(membershipOrganizationAssignments.membershipId, input.membershipId), eq(membershipOrganizationAssignments.status, "active"),
-          or(
-            sql`${membershipOrganizationAssignments.effectiveFrom} < ${input.effectiveFrom}`,
-            ...(input.effectiveUntil ? [or(isNull(membershipOrganizationAssignments.effectiveUntil), gt(membershipOrganizationAssignments.effectiveUntil, input.effectiveUntil))!] : []),
-          )));
+          or(...invalidAssignmentBounds)));
       const [row] = await tx.update(tenantMemberships).set({ effectiveFrom: input.effectiveFrom, effectiveUntil: input.effectiveUntil,
         guestExpiresAt: input.guestExpiresAt, version: sql`${tenantMemberships.version} + 1` })
         .where(and(eq(tenantMemberships.tenantId, tenantId), eq(tenantMemberships.id, input.membershipId), eq(tenantMemberships.version, input.version)))
@@ -385,7 +400,10 @@ export class DatabaseMembershipAdministrationStore {
       if (current.actorId !== input.event.subjectId) throw new MembershipAdministrationError("INVALID_REQUEST");
       const [changed] = await tx.update(tenantMemberships).set({ status: input.to, version: sql`${tenantMemberships.version} + 1` })
         .where(and(eq(tenantMemberships.tenantId, tenantId), eq(tenantMemberships.id, input.membershipId), eq(tenantMemberships.status, from), eq(tenantMemberships.version, input.version),
-          ...(input.to === "active" ? [or(isNull(tenantMemberships.effectiveUntil), gt(tenantMemberships.effectiveUntil, new Date()))!] : [])))
+          ...(input.to === "active" ? [
+            or(isNull(tenantMemberships.effectiveUntil), gt(tenantMemberships.effectiveUntil, new Date()))!,
+            sql`(${tenantMemberships.membershipType} <> 'guest' OR ${tenantMemberships.guestExpiresAt} > now())`,
+          ] : [])))
         .returning({ id: tenantMemberships.id });
       if (!changed) throw new MembershipAdministrationError("VERSION_CONFLICT");
       if (input.to === "suspended") {

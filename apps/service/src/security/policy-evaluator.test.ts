@@ -175,6 +175,10 @@ describe("M09 central policy evaluator", () => {
   it("requires exact current guest scopes and prevents tenant-wide guest grants", async () => {
     const guestRequest = { ...baseRequest, actor: { ...baseRequest.actor, membershipType: "guest" as const, guestExpiresAt: "2027-01-01T00:00:00.000Z" } };
     const input = fixture({ request: guestRequest, permissions: [allowRead] });
+    await expect(evaluatePolicy({ ...input, request: { ...guestRequest, actor: { ...guestRequest.actor, guestExpiresAt: undefined } }, guestScopes: [{ resourceType: "contact", action: "contacts:read", effectiveFrom: now, effectiveUntil: null }] }))
+      .resolves.toMatchObject({ reason: "membership_inactive" });
+    await expect(evaluatePolicy({ ...input, request: { ...guestRequest, actor: { ...guestRequest.actor, guestExpiresAt: now } }, guestScopes: [{ resourceType: "contact", action: "contacts:read", effectiveFrom: now, effectiveUntil: null }] }))
+      .resolves.toMatchObject({ reason: "membership_inactive" });
     await expect(evaluatePolicy(input)).resolves.toMatchObject({ reason: "default_deny" });
     await expect(evaluatePolicy({ ...input, guestScopes: [{ resourceType: "contact", action: "contacts:read", effectiveFrom: now, effectiveUntil: null }] }))
       .resolves.toMatchObject({ reason: "allowed" });

@@ -937,7 +937,6 @@ export const guestMembershipScopes = pgTable(
   (table) => [
     uniqueIndex("guest_membership_scopes_tenant_id_id_uq").on(table.tenantId, table.id),
     index("guest_membership_scopes_lookup_idx").on(table.tenantId, table.membershipId, table.status, table.effectiveFrom),
-    uniqueIndex("guest_membership_scopes_active_uq").on(table.tenantId, table.membershipId, table.resourceType, table.action).where(sql`${table.status} = 'active'`),
     foreignKey({ name: "guest_membership_scopes_membership_fk", columns: [table.tenantId, table.membershipId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.id] }),
     foreignKey({ name: "guest_membership_scopes_grantor_fk", columns: [table.tenantId, table.createdByActorId], foreignColumns: [tenantMemberships.tenantId, tenantMemberships.actorId] }),
     check("guest_membership_scopes_resource_ck", sql`${table.resourceType} ~ '^[a-z][a-z0-9._-]{0,63}$'`),

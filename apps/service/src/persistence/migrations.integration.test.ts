@@ -370,14 +370,39 @@ describeIfDatabase("PostgreSQL migrations", () => {
     await cleanDatabasePool.query("INSERT INTO tenant_memberships (id, tenant_id, actor_id, status, membership_type, effective_from, guest_expires_at) VALUES ($1, $2, $3, 'active', 'guest', '2025-01-01Z', '2027-01-01Z')", [guestMembership, tenantId, guestActor]);
     await cleanDatabasePool.query("INSERT INTO guest_membership_scopes (tenant_id, membership_id, resource_type, action, effective_from, effective_until, created_by_actor_id) VALUES ($1, $2, 'account', 'read', '2026-01-01Z', '2026-12-31Z', $3)", [tenantId, guestMembership, actorOne]);
     await cleanDatabasePool.query("INSERT INTO guest_membership_scopes (tenant_id, membership_id, resource_type, action, effective_from, effective_until, created_by_actor_id) VALUES ($1, $2, 'account', 'read', '2026-12-31Z', '2027-01-01Z', $3)", [tenantId, guestMembership, actorOne]);
+    await expect(cleanDatabasePool.query("INSERT INTO guest_membership_scopes (tenant_id, membership_id, resource_type, action, effective_from, effective_until, created_by_actor_id) VALUES ($1, $2, 'account', 'read', '2026-12-30Z', '2027-01-01Z', $3)", [tenantId, guestMembership, actorOne])).rejects.toMatchObject({ code: "23P01" });
     await expect(cleanDatabasePool.query("INSERT INTO guest_membership_scopes (tenant_id, membership_id, resource_type, action, effective_from, created_by_actor_id) VALUES ($1, $2, 'contact', 'read', '2026-01-01Z', $3)", [tenantId, membershipOne, actorOne])).rejects.toMatchObject({ code: "23514" });
     await expect(cleanDatabasePool.query("INSERT INTO guest_membership_scopes (tenant_id, membership_id, resource_type, action, effective_from, effective_until, created_by_actor_id) VALUES ($1, $2, 'contact', 'read', '2026-12-31Z', '2027-01-02Z', $3)", [tenantId, guestMembership, actorOne])).rejects.toMatchObject({ code: "23514" });
+
+    const membershipWriteTeam = randomUUID();
+    await cleanDatabasePool.query("INSERT INTO teams (id, tenant_id, name) VALUES ($1, $2, 'Concurrent assignment target')", [membershipWriteTeam, tenantId]);
+    const isolatedUrl = new URL(databaseUrl!);
+    isolatedUrl.pathname = `/${databaseName}`;
+    const membershipPool = new Pool({ connectionString: isolatedUrl.toString(), max: 2 });
+    let assignmentResults: PromiseSettledResult<unknown>[];
+    let scopeResults: PromiseSettledResult<unknown>[];
+    try {
+      assignmentResults = await Promise.allSettled([
+        membershipPool.query("INSERT INTO membership_organization_assignments (tenant_id, membership_id, organization_kind, organization_id, effective_from, effective_until, created_by_actor_id) VALUES ($1, $2, 'team', $3, '2026-04-01Z', '2026-06-01Z', $4)", [tenantId, membershipOne, membershipWriteTeam, actorOne]),
+        membershipPool.query("INSERT INTO membership_organization_assignments (tenant_id, membership_id, organization_kind, organization_id, effective_from, effective_until, created_by_actor_id) VALUES ($1, $2, 'team', $3, '2026-05-01Z', '2026-07-01Z', $4)", [tenantId, membershipOne, membershipWriteTeam, actorOne]),
+      ]);
+      scopeResults = await Promise.allSettled([
+        membershipPool.query("INSERT INTO guest_membership_scopes (tenant_id, membership_id, resource_type, action, effective_from, effective_until, created_by_actor_id) VALUES ($1, $2, 'account', 'write', '2026-04-01Z', '2026-06-01Z', $3)", [tenantId, guestMembership, actorOne]),
+        membershipPool.query("INSERT INTO guest_membership_scopes (tenant_id, membership_id, resource_type, action, effective_from, effective_until, created_by_actor_id) VALUES ($1, $2, 'account', 'write', '2026-05-01Z', '2026-07-01Z', $3)", [tenantId, guestMembership, actorOne]),
+      ]);
+    } finally {
+      await membershipPool.end();
+    }
+    for (const results of [assignmentResults, scopeResults]) {
+      expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+      expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
+      const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+      expect(rejected?.reason).toMatchObject({ code: "23P01" });
+    }
 
     const concurrentOne = randomUUID();
     const concurrentTwo = randomUUID();
     await cleanDatabasePool.query("INSERT INTO departments (id, tenant_id, name) VALUES ($1, $2, 'Concurrent one'), ($3, $2, 'Concurrent two')", [concurrentOne, tenantId, concurrentTwo]);
-    const isolatedUrl = new URL(databaseUrl!);
-    isolatedUrl.pathname = `/${databaseName}`;
     const concurrentPool = new Pool({ connectionString: isolatedUrl.toString(), max: 2 });
     let concurrentResults: PromiseSettledResult<unknown>[];
     try {

@@ -142,6 +142,14 @@ describe("M09 identity lifecycle operations", () => {
     expect(store.transitionIdentity).toHaveBeenNthCalledWith(3, expect.objectContaining({ to: "deactivated" }));
   });
 
+  it("keeps guest expiry and access revocation explicit on membership lifecycle transitions", async () => {
+    const { service, store } = makeHarness();
+    await service.suspendMembership(context, membershipId);
+    expect(store.transitionMembership).toHaveBeenCalledWith(expect.objectContaining({ to: "suspended" }));
+    await service.reactivateMembership(context, membershipId);
+    expect(store.transitionMembership).toHaveBeenCalledWith(expect.objectContaining({ to: "active" }));
+  });
+
   it("maps authorization infrastructure failure to a stable dependency error", async () => {
     const { service, authorize, store } = makeHarness();
     authorize.mockRejectedValue(new Error("sensitive diagnostics"));

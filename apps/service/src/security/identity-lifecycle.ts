@@ -5,9 +5,11 @@ import type { ServiceDatabase, ServiceTransaction } from "../persistence/databas
 import {
   actors,
   browserSessions,
+  guestMembershipScopes,
   identityInvitations,
   identityProviderLinks,
   localCredentials,
+  membershipOrganizationAssignments,
   securitySessions,
   tenantMemberships,
   tenants,
@@ -466,6 +468,18 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
         if (!membership) throw new IdentityLifecycleError("VERSION_CONFLICT");
         membershipId = membership.id;
       }
+      await tx.update(membershipOrganizationAssignments).set({ status: "revoked", version: sql`${membershipOrganizationAssignments.version} + 1`, updatedAt: new Date() })
+        .where(and(
+          eq(membershipOrganizationAssignments.tenantId, input.tenantId),
+          eq(membershipOrganizationAssignments.membershipId, membershipId),
+          eq(membershipOrganizationAssignments.status, "active"),
+        ));
+      await tx.update(guestMembershipScopes).set({ status: "revoked", version: sql`${guestMembershipScopes.version} + 1`, updatedAt: new Date() })
+        .where(and(
+          eq(guestMembershipScopes.tenantId, input.tenantId),
+          eq(guestMembershipScopes.membershipId, membershipId),
+          eq(guestMembershipScopes.status, "active"),
+        ));
       await tx.update(identityInvitations).set({ status: "expired", version: sql`${identityInvitations.version} + 1`, updatedAt: new Date() })
         .where(and(eq(identityInvitations.tenantId, input.tenantId), eq(identityInvitations.membershipId, membershipId), eq(identityInvitations.status, "pending")));
       const [invitation] = await tx.insert(identityInvitations).values({
@@ -516,6 +530,18 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
       }
       if (row.tenantStatus !== "active" || row.actorStatus !== "active") {
         throw new IdentityLifecycleError("INVITATION_INVALID");
+      }
+      const [invitedMembership] = await tx.select({ membershipType: tenantMemberships.membershipType, guestExpiresAt: tenantMemberships.guestExpiresAt })
+        .from(tenantMemberships)
+        .where(and(
+          eq(tenantMemberships.tenantId, invitation.tenantId),
+          eq(tenantMemberships.id, invitation.membershipId),
+          eq(tenantMemberships.status, "invited"),
+        ))
+        .for("share")
+        .limit(1);
+      if (!invitedMembership || (invitedMembership.membershipType === "guest" && (!invitedMembership.guestExpiresAt || invitedMembership.guestExpiresAt <= new Date()))) {
+        throw new IdentityLifecycleError("INVITATION_EXPIRED");
       }
       const matchingLink = await tx.select({ actorId: identityProviderLinks.actorId })
         .from(identityProviderLinks)
@@ -615,7 +641,10 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
         eq(tenantMemberships.id, input.membershipId),
         eq(tenantMemberships.status, from),
         ...(input.to === "active"
-          ? [or(isNull(tenantMemberships.effectiveUntil), gt(tenantMemberships.effectiveUntil, new Date()))!]
+          ? [
+            or(isNull(tenantMemberships.effectiveUntil), gt(tenantMemberships.effectiveUntil, new Date()))!,
+            sql`(${tenantMemberships.membershipType} <> 'guest' OR ${tenantMemberships.guestExpiresAt} > now())`,
+          ]
           : []),
       )).returning({ actorId: tenantMemberships.actorId });
       if (!membership) throw new IdentityLifecycleError("INVALID_TRANSITION");
@@ -625,6 +654,12 @@ export class DatabaseIdentityLifecycleStore implements IdentityLifecycleStore {
         membership.actorId,
       );
       if (input.to === "suspended") {
+        await tx.update(guestMembershipScopes).set({ status: "revoked", version: sql`${guestMembershipScopes.version} + 1`, updatedAt: new Date() })
+          .where(and(
+            eq(guestMembershipScopes.tenantId, input.tenantId),
+            eq(guestMembershipScopes.membershipId, input.membershipId),
+            eq(guestMembershipScopes.status, "active"),
+          ));
         // Provider-session references are actor-wide, while browser sessions
         // bind the tenant membership and can be revoked narrowly.
         await tx.update(securitySessions).set({ status: "revoked", revokedAt: new Date(), version: sql`${securitySessions.version} + 1` })

@@ -486,8 +486,10 @@ export async function evaluatePolicy(input: EvaluatePolicyInput): Promise<Policy
       (request.expectedPolicyVersion !== undefined && request.expectedPolicyVersion !== input.policySnapshot.version)) {
       return result("stale_version", { policyVersion: input.policySnapshot.version, membershipVersion: request.actor.membershipVersion });
     }
-    if (request.actor.membershipType === "guest" && request.actor.guestExpiresAt !== undefined) {
-      const guestExpiry = parseInstant(request.actor.guestExpiresAt);
+    if (request.actor.membershipType === "guest") {
+      const guestExpiry = request.actor.guestExpiresAt === undefined
+        ? undefined
+        : parseInstant(request.actor.guestExpiresAt);
       if (guestExpiry === undefined || guestExpiry <= evaluatedAt) return result("membership_inactive", { policyVersion: input.policySnapshot.version, membershipVersion: request.actor.membershipVersion });
     }
     if (input.policySnapshot.status === "unavailable") return result("dependency_unavailable", { policyVersion: input.policySnapshot.version, membershipVersion: request.actor.membershipVersion });

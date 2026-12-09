@@ -56,6 +56,24 @@ describe("MembershipAdministrationService", () => {
     expect(store.transitionMembership).not.toHaveBeenCalled();
   });
 
+  it("does not reactivate an expired guest membership", async () => {
+    const { store } = storeDouble();
+    vi.mocked(store.findMembership).mockResolvedValue({
+      id: membershipId,
+      tenantId,
+      actorId: "guest-actor",
+      status: "suspended",
+      membershipType: "guest",
+      effectiveFrom: "2026-01-01T00:00:00.000Z",
+      effectiveUntil: null,
+      guestExpiresAt: "2026-12-07T11:59:59.999Z",
+      version: 4,
+    });
+    const service = new MembershipAdministrationService(store, { authorize: async () => true }, () => now);
+    await expect(service.reactivateMembership(context, membershipId, 4)).rejects.toMatchObject({ code: "INVALID_TRANSITION" });
+    expect(store.transitionMembership).not.toHaveBeenCalled();
+  });
+
   it("allows multiple organization assignments and validates tenant-selected membership authorization", async () => {
     const { store } = storeDouble();
     const service = new MembershipAdministrationService(store, { authorize: async () => true }, () => now);

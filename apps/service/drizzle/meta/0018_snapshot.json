@@ -4769,40 +4769,6 @@
           "method": "btree",
           "with": {}
         },
-        "guest_membership_scopes_active_uq": {
-          "name": "guest_membership_scopes_active_uq",
-          "columns": [
-            {
-              "expression": "tenant_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "membership_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "resource_type",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "action",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"guest_membership_scopes\".\"status\" = 'active'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "guest_membership_scopes_lookup_idx": {
           "name": "guest_membership_scopes_lookup_idx",
           "columns": [
