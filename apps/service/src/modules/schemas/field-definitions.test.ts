@@ -86,6 +86,30 @@ describe("M05 stable field identity and definition metadata", () => {
       .toThrowError(expect.objectContaining({ code: "M05_FIELD_TYPE_UNSUPPORTED" }));
   });
 
+  it("validates typed constraints against field types and rejects defaults that violate them", () => {
+    const constrained = normalizeM05FieldDefinition(input({
+      typeKey: "text",
+      typeConfiguration: { maxLength: 20 },
+      constraints: [
+        { kind: "length", configuration: { min: 2, max: 10 } },
+        { kind: "pattern", configuration: { pattern: "^[A-Z]+$" } },
+      ],
+    }), "crm");
+    expect(constrained.constraints.map(({ kind }) => kind)).toEqual(["length", "pattern"]);
+    expect(() => normalizeM05FieldDefinition(input({
+      defaultValue: "outside",
+      constraints: [{ kind: "length", configuration: { max: 3 } }],
+    }), "crm")).toThrowError(expect.objectContaining({ code: "M05_FIELD_DEFINITION_INVALID", path: "defaultValue" }));
+    expect(() => normalizeM05FieldDefinition(input({
+      constraints: [{ kind: "pattern", configuration: { pattern: "(a+)+$" } }],
+    }), "crm")).toThrowError(expect.objectContaining({ code: "M05_FIELD_DEFINITION_INVALID", path: "constraints" }));
+    expect(() => normalizeM05FieldDefinition(input({
+      typeKey: "integer",
+      typeConfiguration: {},
+      constraints: [{ kind: "pattern", configuration: { pattern: "^[0-9]+$" } }],
+    }), "crm")).toThrowError(expect.objectContaining({ code: "M05_FIELD_DEFINITION_INVALID", path: "constraints" }));
+  });
+
   it("keeps required, nullable, read-only, write-once, hidden, and deprecated semantics distinct", () => {
     const field = normalizeM05FieldDefinition(input({
       required: true,

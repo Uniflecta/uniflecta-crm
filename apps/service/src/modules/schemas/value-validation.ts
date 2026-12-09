@@ -10,6 +10,7 @@ import {
   M05FieldDefinitionError,
 } from "./field-definitions.js";
 import { M05FieldTypeError, normalizeM05FieldValue, type M05CanonicalValue } from "./type-system.js";
+import { validateM05FieldConstraints } from "./constraints.js";
 
 const MAX_PAYLOAD_FIELDS = 512;
 const MAX_ISSUES = 128;
@@ -139,7 +140,9 @@ export async function validateM05Values(input: M05ValidateValuesInput): Promise<
       if (operation === "create" && !field.deprecated) {
         if (Object.hasOwn(field, "defaultValue")) {
           try {
-            normalized[field.fieldId] = normalizeM05FieldValue(field.typeKey, field.typeConfiguration, field.defaultValue);
+            const value = normalizeM05FieldValue(field.typeKey, field.typeConfiguration, field.defaultValue);
+            appendConstraintIssues(issues, field, value);
+            normalized[field.fieldId] = value;
           } catch {
             issues.push(valueIssue(field, "value.invalid", "The field value is invalid."));
           }
@@ -169,7 +172,9 @@ export async function validateM05Values(input: M05ValidateValuesInput): Promise<
     }
     try {
       const safeValue = copyBoundedJsonValue(descriptor.value, budget, 0, new WeakSet());
-      normalized[field.fieldId] = normalizeM05FieldValue(field.typeKey, field.typeConfiguration, safeValue);
+      const value = normalizeM05FieldValue(field.typeKey, field.typeConfiguration, safeValue);
+      appendConstraintIssues(issues, field, value);
+      normalized[field.fieldId] = value;
     } catch (error) {
       if (error instanceof M05PayloadLimitError) {
         issues.push(issue("M05_RESOURCE_LIMIT_EXCEEDED", "value.limit", fieldPath(field), "The field value exceeds supported limits.", field.fieldId));
@@ -185,6 +190,18 @@ export async function validateM05Values(input: M05ValidateValuesInput): Promise<
 
   if (issues.length > 0) return result(schema, issues.slice(0, MAX_ISSUES));
   return result(schema, [], normalized);
+}
+
+function appendConstraintIssues(
+  issues: M05ValueValidationIssue[],
+  field: M05FieldDefinition,
+  value: M05CanonicalValue,
+): void {
+  if (issues.length >= MAX_ISSUES) return;
+  for (const ruleId of validateM05FieldConstraints(field.constraints, value)) {
+    issues.push(valueIssue(field, ruleId, "The field value does not satisfy a configured rule."));
+    if (issues.length >= MAX_ISSUES) return;
+  }
 }
 
 function result(

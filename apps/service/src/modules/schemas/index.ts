@@ -11,6 +11,16 @@ export {
   type M05TenantOperation,
 } from "./contracts.js";
 export {
+  M05FieldConstraintError,
+  M05FieldConstraintInputSchema,
+  M05FieldConstraintSchema,
+  M05FieldConstraintsInputSchema,
+  normalizeM05FieldConstraints,
+  validateM05FieldConstraints,
+  type M05FieldConstraint,
+  type M05FieldConstraintInput,
+} from "./constraints.js";
+export {
   M05FieldDefinitionError,
   M05FieldDefinitionInputSchema,
   M05FieldDefinitionSchema,

@@ -138,7 +138,29 @@ export class M05Repository {
         eq(schemaFieldLocalizations.schemaRevision, input.revision),
         eq(schemaFieldLocalizations.fieldId, input.fieldId),
       ));
-    return normalizeM05FieldDefinitionView({ ...row, localizations });
+    const constraints = await this.database.orm.select({
+      constraintKey: schemaFieldConstraints.constraintKey,
+      constraintKind: schemaFieldConstraints.constraintKind,
+      configuration: schemaFieldConstraints.configuration,
+    })
+      .from(schemaFieldConstraints)
+      .where(and(
+        eq(schemaFieldConstraints.tenantId, tenantId),
+        eq(schemaFieldConstraints.schemaId, input.schemaId),
+        eq(schemaFieldConstraints.schemaRevision, input.revision),
+        eq(schemaFieldConstraints.fieldId, input.fieldId),
+      ))
+      .orderBy(asc(schemaFieldConstraints.constraintKey));
+    return normalizeM05FieldDefinitionView({
+      ...row,
+      constraints: constraints.map(({ constraintKey, constraintKind, configuration }) =>
+        constraintKey === constraintKind ? { kind: constraintKind, configuration } : { kind: constraintKind, configuration: null }),
+      localizations: localizations.map((localization) => ({
+        ...localization,
+        ...(localization.description === null ? { description: undefined } : {}),
+        ...(localization.helpText === null ? { helpText: undefined } : {}),
+      })),
+    });
   }
 
   /**
@@ -325,14 +347,19 @@ export class M05Repository {
       ))
       .orderBy(asc(schemaFieldDefinitions.fieldId))
       .limit(513);
-    const storedConstraints = await this.database.orm.select({ id: schemaFieldConstraints.id })
+    const storedConstraints = await this.database.orm.select({
+      fieldId: schemaFieldConstraints.fieldId,
+      constraintKey: schemaFieldConstraints.constraintKey,
+      constraintKind: schemaFieldConstraints.constraintKind,
+      configuration: schemaFieldConstraints.configuration,
+    })
       .from(schemaFieldConstraints)
       .where(and(
         eq(schemaFieldConstraints.tenantId, tenantId),
         eq(schemaFieldConstraints.schemaId, input.schemaId),
         eq(schemaFieldConstraints.schemaRevision, input.revision),
       ))
-      .limit(1);
+      .limit(4097);
     const storedExpressions = await this.database.orm.select({ id: schemaFieldExpressionReferences.id })
       .from(schemaFieldExpressionReferences)
       .where(and(
@@ -343,8 +370,12 @@ export class M05Repository {
       .limit(1);
     const fields: M05FieldDefinition[] = [];
     const issues: Array<{ code: string; path: string; fieldId?: string }> = [];
-    if (storedConstraints.length > 0) {
-      issues.push({ code: "M05_SCHEMA_CONSTRAINT_VALIDATION_UNAVAILABLE", path: "constraints" });
+    const constraintsByField = new Map<string, Array<{ kind: string; configuration: unknown }>>();
+    if (storedConstraints.length > 4096) issues.push({ code: "M05_SCHEMA_CONSTRAINT_LIMIT_EXCEEDED", path: "constraints" });
+    for (const constraint of storedConstraints.slice(0, 4096)) {
+      const fieldConstraints = constraintsByField.get(constraint.fieldId) ?? [];
+      fieldConstraints.push({ kind: constraint.constraintKind, configuration: constraint.configuration });
+      constraintsByField.set(constraint.fieldId, fieldConstraints);
     }
     if (storedExpressions.length > 0) {
       issues.push({ code: "M05_SCHEMA_EXPRESSION_VALIDATION_UNAVAILABLE", path: "expressions" });
@@ -352,7 +383,15 @@ export class M05Repository {
     for (const { fieldId } of rows.slice(0, 512)) {
       try {
         const definition = await this.getFieldDefinition({ ...input, fieldId });
-        if (definition) fields.push(definition);
+        if (definition) {
+          const persistedConstraints = (constraintsByField.get(fieldId) ?? [])
+            .map(({ kind, configuration }) => ({ kind, configuration }))
+            .sort((left, right) => left.kind.localeCompare(right.kind));
+          if (JSON.stringify(definition.constraints) !== JSON.stringify(persistedConstraints)) {
+            issues.push({ code: "M05_FIELD_CONSTRAINT_INVALID", path: "fields", fieldId });
+          }
+          fields.push(definition);
+        }
         else issues.push({ code: "M05_SCHEMA_FIELD_ACCESS_INCOMPLETE", path: "fields" });
       } catch (error) {
         if (!(error instanceof M05FieldDefinitionError) && !(error instanceof M05FieldTypeError)) {
@@ -469,6 +508,17 @@ export class M05Repository {
         typeConfiguration: definition.typeConfiguration,
         definitionMetadata: createM05DefinitionMetadata(definition),
       });
+      if (definition.constraints.length > 0) {
+        await transaction.insert(schemaFieldConstraints).values(definition.constraints.map((constraint) => ({
+          tenantId,
+          schemaId: input.schemaId,
+          schemaRevision: input.revision,
+          fieldId,
+          constraintKey: constraint.kind,
+          constraintKind: constraint.kind,
+          configuration: constraint.configuration,
+        })));
+      }
       await transaction.insert(schemaFieldLocalizations).values(definition.localizations.map((localization) => ({
         tenantId,
         schemaId: input.schemaId,

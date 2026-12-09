@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { Pool } from "pg";
@@ -263,6 +263,7 @@ describeIfDatabase("M05 repository PostgreSQL integration", () => {
           typeKey: "text",
           typeConfiguration: { nullable: true, maxLength: 80 },
           required: true,
+          constraints: [{ kind: "length", configuration: { max: 30 } }],
           readOnly: false,
           writeOnce: false,
           hiddenByDefault: true,
@@ -313,8 +314,8 @@ describeIfDatabase("M05 repository PostgreSQL integration", () => {
         contractVersion: "m09.v1",
         field: input.field,
         operation: input.operation,
-        effect: "deny",
-        reason: "explicit_deny",
+        effect: input.operation === "read" ? "omit" : "deny",
+        reason: input.operation === "read" ? "explicit_deny" : "explicit_deny",
       }),
     });
     await expect(deniedFieldRead.getFieldDefinition({ context, schemaId, revision: 1, fieldId })).resolves.toBeNull();
@@ -347,6 +348,7 @@ describeIfDatabase("M05 repository PostgreSQL integration", () => {
           typeKey: "text",
           typeConfiguration: { nullable: true, maxLength: 80 },
           required: false,
+          constraints: [{ kind: "length", configuration: { max: 30 } }],
           readOnly: false,
           writeOnce: false,
           hiddenByDefault: false,
@@ -378,23 +380,18 @@ describeIfDatabase("M05 repository PostgreSQL integration", () => {
       revision: draft,
       valid: true,
       issues: [],
-      fields: [{ fieldId, fieldKey: "display_name", localizations: [{ locale: "en", label: "Display name" }] }],
+      fields: [{
+        fieldId,
+        fieldKey: "display_name",
+        constraints: [{ kind: "length", configuration: { max: 30 } }],
+        localizations: [{ locale: "en", label: "Display name" }],
+      }],
     });
     await expect(repository.assembleSchemaRevision({ context, schemaId, revision: 99 })).resolves.toBeNull();
 
-    await serviceDatabase.orm.insert(schemaFieldConstraints).values({
-      tenantId,
-      schemaId,
-      schemaRevision: 2,
-      fieldId,
-      constraintKey: "minimum",
-      constraintKind: "range",
-      configuration: { minimum: 1 },
-    });
-    await expect(repository.assembleSchemaRevision({ context, schemaId, revision: 2 })).resolves.toMatchObject({
-      valid: false,
-      issues: [{ code: "M05_SCHEMA_CONSTRAINT_VALIDATION_UNAVAILABLE", path: "constraints" }],
-    });
+    await expect(serviceDatabase.orm.select().from(schemaFieldConstraints)
+      .where(and(eq(schemaFieldConstraints.schemaId, schemaId), eq(schemaFieldConstraints.schemaRevision, 2))))
+      .resolves.toMatchObject([{ constraintKey: "length", constraintKind: "length", configuration: { max: 30 } }]);
   });
 });
 

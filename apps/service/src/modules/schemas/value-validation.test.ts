@@ -206,6 +206,42 @@ describe("M05 uniform value validation and normalization", () => {
     expect(updated.values).not.toHaveProperty(fieldIds.nullable);
   });
 
+  it("evaluates static constraints after normalization for supplied values and defaults", async () => {
+    const constrained = {
+      ...snapshot,
+      fields: [
+        field(fieldIds.name, "name", "text", { nullable: true, maxLength: 20 }, {
+          constraints: [
+            { kind: "length", configuration: { min: 2, max: 8 } },
+            { kind: "pattern", configuration: { pattern: "^[A-Z]+$" } },
+          ],
+        }),
+        field(fieldIds.count, "count", "decimal", { precision: 8, scale: 3 }, {
+          defaultValue: "12.30",
+          constraints: [{ kind: "precision_scale", configuration: { precision: 4, scale: 2 } }],
+        }),
+        field(fieldIds.enabled, "enabled", "integer", {}, {
+          constraints: [{ kind: "range", configuration: { min: 1, max: 5 } }],
+        }),
+        field(fieldIds.nullable, "nullable_value", "text", { nullable: true }, {
+          constraints: [{ kind: "length", configuration: { min: 1 } }],
+        }),
+      ],
+    };
+    const accepted = await validateM05Values(validationInput({ schema: constrained, values: { name: "ABC", enabled: 3, nullable_value: null } }));
+    expect(accepted.valid).toBe(true);
+    expect(accepted.values?.[fieldIds.count]).toBe("12.3");
+
+    const rejected = await validateM05Values(validationInput({ schema: constrained, values: { name: "lower", enabled: 8, nullable_value: "" } }));
+    expect(rejected.valid).toBe(false);
+    expect(rejected.issues.map(({ ruleId, fieldId }) => [ruleId, fieldId])).toEqual([
+      ["constraint.pattern", fieldIds.name],
+      ["constraint.range", fieldIds.enabled],
+      ["constraint.length", fieldIds.nullable],
+    ]);
+    expect(rejected.issues.every(({ path }) => path === `fields.${fieldIds.name}` || path === `fields.${fieldIds.enabled}` || path === `fields.${fieldIds.nullable}`)).toBe(true);
+  });
+
   it("returns bounded safe diagnostics without echoing values or unknown field names", async () => {
     const result = await validateM05Values(validationInput({ values: { name: "SECRET-VALUE", hidden_private_field: "secret" } }));
     expect(result.valid).toBe(false);

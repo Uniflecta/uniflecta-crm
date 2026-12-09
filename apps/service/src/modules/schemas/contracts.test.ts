@@ -3,6 +3,22 @@ import { describe, expect, it } from "vitest";
 import * as publicM05 from "./index.js";
 
 describe("M05 public contracts", () => {
+  it("exports and validates closed field-level constraint definitions", () => {
+    expect(Value.Check(publicM05.M05FieldConstraintInputSchema, {
+      kind: "range",
+      configuration: { min: 1, max: 10 },
+    })).toBe(true);
+    expect(Value.Check(publicM05.M05FieldConstraintInputSchema, {
+      kind: "range",
+      configuration: { min: 1, sql: "not-allowed" },
+    })).toBe(false);
+    expect(publicM05.normalizeM05FieldConstraints(
+      [{ kind: "range", configuration: { min: 1, max: 10 } }],
+      "integer",
+      {},
+    )).toEqual([{ kind: "range", configuration: { min: 1, max: 10 } }]);
+  });
+
   it("validates domain views and rejects persistence-shaped extras", () => {
     expect(Value.Check(publicM05.M05SchemaIdentitySchema, {
       id: "00000000-0000-4000-8000-000000000001",

@@ -1,6 +1,12 @@
 import { Type, type Static } from "@fastify/type-provider-typebox";
 import { Value } from "typebox/value";
 import {
+  M05FieldConstraintsInputSchema,
+  normalizeM05FieldConstraints,
+  validateM05FieldConstraints,
+  type M05FieldConstraint,
+} from "./constraints.js";
+import {
   getM05FieldTypeDescriptor,
   M05FieldTypeError,
   validateM05FieldTypeConfiguration,
@@ -39,6 +45,7 @@ export const M05FieldDefinitionInputSchema = Type.Object(
     typeKey: Type.String({ minLength: 1, maxLength: 64 }),
     typeConfiguration: Type.Record(Type.String(), Type.Unknown()),
     required: Type.Boolean(),
+    constraints: Type.Optional(M05FieldConstraintsInputSchema),
     readOnly: Type.Boolean(),
     writeOnce: Type.Boolean(),
     hiddenByDefault: Type.Boolean(),
@@ -71,6 +78,7 @@ export const M05FieldDefinitionSchema = Type.Object(
     typeKey: Type.String({ minLength: 1, maxLength: 64 }),
     typeConfiguration: Type.Record(Type.String(), Type.Unknown()),
     required: Type.Boolean(),
+    constraints: M05FieldConstraintsInputSchema,
     nullable: Type.Boolean(),
     readOnly: Type.Boolean(),
     writeOnce: Type.Boolean(),
@@ -135,6 +143,7 @@ export function normalizeM05FieldDefinition(
   readonly deprecated: boolean;
   readonly typeKey: M05SupportedFieldTypeKey;
   readonly typeConfiguration: M05CanonicalConfiguration;
+  readonly constraints: readonly M05FieldConstraint[];
   readonly nullable: boolean;
   readonly defaultValue?: M05CanonicalValue;
   readonly localizations: M05FieldLocalization[];
@@ -171,11 +180,21 @@ export function normalizeM05FieldDefinition(
     ? normalizeDefault(definition.typeKey as M05SupportedFieldTypeKey, typeConfiguration, definition.defaultValue)
     : undefined;
   const nullable = typeConfiguration.nullable === true;
+  let constraints: readonly M05FieldConstraint[];
+  try {
+    constraints = normalizeM05FieldConstraints(definition.constraints, definition.typeKey as M05SupportedFieldTypeKey, typeConfiguration);
+  } catch {
+    throw new M05FieldDefinitionError("M05_FIELD_DEFINITION_INVALID", "constraints");
+  }
+  if (Object.hasOwn(definition, "defaultValue") && validateDefaultConstraints(defaultValue, constraints)) {
+    throw new M05FieldDefinitionError("M05_FIELD_DEFINITION_INVALID", "defaultValue");
+  }
   const normalized = {
     fieldKey: definition.fieldKey,
     typeKey: definition.typeKey as M05SupportedFieldTypeKey,
     typeConfiguration,
     required: definition.required,
+    constraints,
     nullable,
     readOnly: definition.readOnly,
     writeOnce: definition.writeOnce,
@@ -187,7 +206,7 @@ export function normalizeM05FieldDefinition(
   if (new TextEncoder().encode(JSON.stringify(normalized)).byteLength > MAX_DEFINITION_BYTES) {
     throw new M05FieldDefinitionError("M05_FIELD_DEFINITION_INVALID", "definition");
   }
-  return Object.freeze(normalized);
+  return Object.freeze({ ...normalized, constraints: [...constraints] });
 }
 
 /** Stable IDs are reused only by carrying them into a new revision; published rows are immutable. */
@@ -256,6 +275,7 @@ export function normalizeM05FieldDefinitionView(input: {
   readonly lifecycleStatus: string;
   readonly definitionMetadata: unknown;
   readonly localizations: readonly unknown[];
+  readonly constraints?: readonly unknown[];
 }): M05FieldDefinition {
   const metadata = requireMetadata(input.definitionMetadata);
   const normalized = normalizeM05FieldDefinition({
@@ -263,6 +283,7 @@ export function normalizeM05FieldDefinitionView(input: {
     typeKey: input.typeKey,
     typeConfiguration: input.typeConfiguration,
     required: metadata.required,
+    constraints: input.constraints ?? metadata.constraints ?? [],
     readOnly: metadata.readOnly,
     writeOnce: metadata.writeOnce,
     hiddenByDefault: metadata.hiddenByDefault,
@@ -287,6 +308,13 @@ export function normalizeM05FieldDefinitionView(input: {
     protected: false,
     deprecated: input.lifecycleStatus === "deprecated" || normalized.deprecated === true,
   });
+}
+
+function validateDefaultConstraints(
+  value: M05CanonicalValue | undefined,
+  constraints: readonly M05FieldConstraint[],
+): boolean {
+  return value !== undefined && validateM05FieldConstraints(constraints, value).length > 0;
 }
 
 function normalizeLocalizations(values: readonly unknown[]): readonly M05FieldLocalization[] {
@@ -355,7 +383,8 @@ function requireMetadata(value: unknown): Record<string, unknown> {
   const metadata = value as Record<string, unknown>;
   const keys = ["required", "nullable", "readOnly", "writeOnce", "hiddenByDefault", "deprecated", "protected"];
   if (keys.some((key) => typeof metadata[key] !== "boolean") ||
-      Object.keys(metadata).some((key) => ![...keys, "defaultValue"].includes(key))) {
+      Object.keys(metadata).some((key) => ![...keys, "defaultValue", "constraints"].includes(key)) ||
+      (metadata.constraints !== undefined && !Value.Check(M05FieldConstraintsInputSchema, metadata.constraints))) {
     throw new M05FieldDefinitionError("M05_FIELD_DEFINITION_INVALID", "metadata");
   }
   return metadata;
