@@ -1,6 +1,7 @@
 import { Algorithm, hash, verify } from "@node-rs/argon2";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createOperationContext } from "./operation-context.js";
+import { createTestClock } from "../testing/test-support.js";
 import {
   AccountRecoveryError,
   AccountRecoveryService,
@@ -14,6 +15,7 @@ const actorId = "20000000-0000-4000-8000-000000000002";
 const context = createOperationContext("recovery-test-request");
 const originalPassword = "correct horse battery staple";
 const newPassword = "a newly recovered passphrase";
+const fixedInstant = new Date("2026-12-25T10:00:00.000Z");
 const argonOptions = {
   algorithm: Algorithm.Argon2id,
   memoryCost: 19_456,
@@ -22,7 +24,7 @@ const argonOptions = {
   outputLen: 32,
 } as const;
 
-function challengeRecord(passwordHash: string, expiresAt = new Date(Date.now() + 60_000)) {
+function challengeRecord(passwordHash: string, expiresAt = new Date(fixedInstant.getTime() + 60_000)) {
   return {
     challengeId: "30000000-0000-4000-8000-000000000003",
     tenantId,
@@ -37,6 +39,7 @@ function challengeRecord(passwordHash: string, expiresAt = new Date(Date.now() +
 }
 
 function makeHarness() {
+  const clock = createTestClock(fixedInstant);
   const state: {
     challenge: ReturnType<typeof challengeRecord> | null;
     used: boolean;
@@ -75,8 +78,8 @@ function makeHarness() {
       state.deliveredSecret = secret;
     }),
   };
-  const service = new AccountRecoveryService(store, rateLimiter, delivery, true, 15, "r".repeat(32));
-  return { state, store, rateLimiter, delivery, service };
+  const service = new AccountRecoveryService(store, rateLimiter, delivery, true, 15, "r".repeat(32), clock.now);
+  return { state, store, rateLimiter, delivery, service, clock };
 }
 
 let storedPasswordHash: string;
@@ -211,7 +214,11 @@ describe("M09 account recovery", () => {
       newPassword,
     })).rejects.toMatchObject({ code: "INVALID_CHALLENGE" });
 
-    harness.state.challenge = challengeRecord(storedPasswordHash, new Date(Date.now() - 1));
+    harness.state.challenge = challengeRecord(
+      storedPasswordHash,
+      new Date(harness.clock.now().getTime() + 1_000),
+    );
+    harness.clock.advance(1_001);
     await expect(harness.service.complete(context, { tenantId, secret: "A".repeat(43), newPassword }))
       .rejects.toMatchObject({ code: "EXPIRED_CHALLENGE" });
   });

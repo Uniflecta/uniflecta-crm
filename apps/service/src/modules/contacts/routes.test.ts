@@ -3,14 +3,17 @@ import type { FastifyPluginAsync } from "fastify";
 import type { AuthorizationPolicy } from "../../security/authorization.js";
 import type { IdentityProvider, TenantMembershipResolver } from "../../security/tenant-context.js";
 import { createApplication } from "../../server.js";
+import { createTestFixtures } from "../../testing/test-support.js";
 import type { AccountResponse, ContactResponse } from "./api-contracts.js";
 import { createContactAccountRoutes, type ContactAccountOperations } from "./routes.js";
 
-const tenantId = "10000000-0000-4000-8000-000000000001";
-const actorId = "20000000-0000-4000-8000-000000000002";
-const membershipId = "30000000-0000-4000-8000-000000000003";
-const contactId = "40000000-0000-4000-8000-000000000004";
-const accountId = "50000000-0000-4000-8000-000000000005";
+const fixtures = createTestFixtures(1_000);
+const defaultActor = fixtures.actor();
+const identity = fixtures.identity({ issuer: defaultActor.issuer, subjectId: defaultActor.subjectId });
+const { tenantId, actorId, membershipId } = defaultActor;
+const otherTenantId = fixtures.tenantId();
+const contactId = fixtures.id();
+const accountId = fixtures.id();
 
 const contact: ContactResponse = {
   id: contactId, givenName: "Ada", middleName: null, familyName: "Lovelace",
@@ -27,13 +30,17 @@ const account: AccountResponse = {
 
 function makeHarness(options: { allow?: boolean; exists?: boolean; ready?: boolean } = {}) {
   const identityProvider: IdentityProvider = {
-    authenticate: async () => ({ contractVersion: "m09.v1", issuer: "https://identity.test", subjectId: "subject" }),
+    authenticate: async () => identity,
   };
   const membershipResolver: TenantMembershipResolver = {
-    resolveMembership: async (identity, resolvedTenant) => ({
-      contractVersion: "m09.v1", issuer: identity.issuer, subjectId: identity.subjectId,
-      actorId, tenantId: resolvedTenant, membershipId,
-    }),
+    resolveMembership: async (resolvedIdentity, resolvedTenant) => resolvedTenant === tenantId
+      ? fixtures.actor({
+          identity: resolvedIdentity,
+          tenantId: resolvedTenant,
+          actorId,
+          membershipId,
+        })
+      : null,
   };
   const authorization: AuthorizationPolicy = {
     isAllowed: vi.fn(async (_actor, _action, resource) => options.allow === true && resource?.tenantId === tenantId),
@@ -162,6 +169,20 @@ describe("M01 contact and account API contracts", () => {
     expect(notFound.json()).toMatchObject({ code: "NOT_FOUND", category: "not_found" });
     expect(notFound.body).not.toContain(contactId);
     await missing.app.close();
+  });
+
+  it("keeps authorization scoped to the selected tenant", async () => {
+    const harness = makeHarness({ allow: true });
+    const response = await harness.app.inject({
+      method: "GET",
+      url: "/api/v1/contacts",
+      headers: { "x-tenant-id": otherTenantId },
+    });
+
+    expect(response.statusCode).toBe(403);
+    expect(harness.authorization.isAllowed).not.toHaveBeenCalled();
+    expect(harness.operations.listContacts).not.toHaveBeenCalled();
+    await harness.app.close();
   });
 
   it("does not register routes until M09 identity, membership, and policy are ready", async () => {
