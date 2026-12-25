@@ -30,6 +30,16 @@ import {
 
 export const M08_EVALUATOR_VERSION = "m08.evaluator.v1" as const;
 
+/** Stable, non-disclosing error codes available to trusted built-in functions. */
+export type M08FunctionEvaluationErrorCode = "M08_CONVERSION_FAILED" | "M08_NUMERIC_OVERFLOW";
+
+export class M08FunctionEvaluationError extends Error {
+  constructor(readonly code: M08FunctionEvaluationErrorCode) {
+    super(code);
+    this.name = "M08FunctionEvaluationError";
+  }
+}
+
 /**
  * A function implementation is trusted, compiled-in service code selected from an
  * immutable function-registry snapshot. Caller input, persisted definitions, and
@@ -325,6 +335,9 @@ class Interpreter {
       rawResult = copyPlainData(rawResult, 0, { count: 0, bytes: 0, seen: new WeakSet<object>() });
     } catch (error) {
       if (error instanceof EvaluationFault) throw error;
+      if (error instanceof M08FunctionEvaluationError) {
+        throw new EvaluationFault("evaluation_failure", error.code, node.span);
+      }
       throw new EvaluationFault("evaluation_failure", "M08_INVALID_FUNCTION_RESULT", node.span);
     }
     if (!runtimeNodeValueMatchesType(rawResult, node.type, node.nullable)) throw new EvaluationFault("evaluation_failure", "M08_INVALID_FUNCTION_RESULT", node.span);
