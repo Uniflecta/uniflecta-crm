@@ -262,6 +262,7 @@ describeIfDatabase("M05 repository PostgreSQL integration", () => {
           fieldKey: "display_name",
           typeKey: "text",
           typeConfiguration: { nullable: true, maxLength: 80 },
+          sensitivity: "public",
           required: true,
           constraints: [{ kind: "length", configuration: { max: 30 } }],
           readOnly: false,
@@ -281,6 +282,7 @@ describeIfDatabase("M05 repository PostgreSQL integration", () => {
           fieldKey: "preferred_name",
           typeKey: "text",
           typeConfiguration: { nullable: true, maxLength: 80 },
+          sensitivity: "confidential",
           required: false,
           readOnly: false,
           writeOnce: true,
@@ -293,6 +295,7 @@ describeIfDatabase("M05 repository PostgreSQL integration", () => {
     await expect(repository.getFieldDefinition({ context, schemaId, revision: 1, fieldId })).resolves.toMatchObject({
       fieldId,
       fieldKey: "display_name",
+      sensitivity: "public",
       required: true,
       nullable: true,
       hiddenByDefault: true,
@@ -301,6 +304,7 @@ describeIfDatabase("M05 repository PostgreSQL integration", () => {
     await expect(repository.getFieldDefinition({ context, schemaId, revision: 2, fieldId })).resolves.toMatchObject({
       fieldId,
       fieldKey: "preferred_name",
+      sensitivity: "confidential",
       required: false,
       writeOnce: true,
       localizations: [{ locale: "en", label: "Preferred name" }],

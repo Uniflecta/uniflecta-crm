@@ -150,7 +150,12 @@ export const FieldDecisionSchema = Type.Object(
   {
     contractVersion,
     field: Type.String({ minLength: 1, maxLength: 128 }),
-    operation: Type.Union([Type.Literal("read"), Type.Literal("write"), Type.Literal("export")]),
+    operation: Type.Union([
+      Type.Literal("read"),
+      Type.Literal("write"),
+      Type.Literal("export"),
+      Type.Literal("sensitive"),
+    ]),
     effect: Type.Union([Type.Literal("allow"), Type.Literal("deny"), Type.Literal("mask"), Type.Literal("omit")]),
     reason: DecisionReasonSchema,
     policyVersion: Type.Optional(Type.Integer({ minimum: 0 })),

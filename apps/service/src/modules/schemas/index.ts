@@ -26,6 +26,7 @@ export {
   M05FieldDefinitionSchema,
   M05FieldLocalizationInputSchema,
   M05FieldLocalizationSchema,
+  M05FieldSensitivitySchema,
   assertM05FieldPresence,
   assertM05FieldWriteAllowed,
   isReservedFieldKey,
@@ -36,6 +37,7 @@ export {
   type M05FieldDefinitionErrorCode,
   type M05FieldDefinitionInput,
   type M05FieldLocalization,
+  type M05FieldSensitivity,
   type M05FieldWriteContext,
 } from "./field-definitions.js";
 export {

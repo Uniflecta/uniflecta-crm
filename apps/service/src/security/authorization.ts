@@ -239,17 +239,52 @@ export async function decideM05FieldAccess(
     readonly schemaId: string;
   },
 ): Promise<FieldDecision> {
-  if (!policy.decideField) throw createM09SecurityError("dependency_unavailable");
   const resource = createM05AuthorizationResource(actor, "schema_field", {
     resourceId: input.fieldId,
     fieldName: input.fieldId,
+  });
+  const decision = await decideFieldAccess(actor, policy, {
+    operation: input.operation,
+    fieldId: input.fieldId,
+    resource: Object.freeze({ ...resource, attributes: Object.freeze({ schemaId: input.schemaId }) }),
+  });
+  if (decision.effect === "deny" ||
+      (input.operation === "write" && decision.effect !== "allow")) {
+    throw new AuthorizationDeniedError();
+  }
+  return decision;
+}
+
+/**
+ * Ask M09 for one field/action decision using an owner-resolved resource snapshot.
+ * Tenant identity is always rebound to the verified actor, never caller metadata.
+ */
+export async function decideFieldAccess(
+  actor: ActorContext,
+  policy: AuthorizationPolicy,
+  input: {
+    readonly operation: FieldDecision["operation"];
+    readonly fieldId: string;
+    readonly resource: AuthorizationResource;
+  },
+): Promise<FieldDecision> {
+  if (!policy.decideField || input.resource.tenantId !== undefined && input.resource.tenantId !== actor.tenantId) {
+    throw createM09SecurityError("dependency_unavailable");
+  }
+  const resource = Object.freeze({
+    ...input.resource,
+    tenantId: actor.tenantId,
+    fieldName: input.resource.fieldName ?? input.fieldId,
+    ...(input.resource.attributes === undefined ? {} : {
+      attributes: Object.freeze({ ...input.resource.attributes }),
+    }),
   });
   let decision: unknown;
   try {
     decision = await policy.decideField(actor, {
       operation: input.operation,
       field: input.fieldId,
-      resource: Object.freeze({ ...resource, attributes: Object.freeze({ schemaId: input.schemaId }) }),
+      resource,
     });
   } catch {
     throw createM09SecurityError("dependency_unavailable");
@@ -259,10 +294,6 @@ export async function decideM05FieldAccess(
       decision.field !== input.fieldId ||
       decision.operation !== input.operation) {
     throw createM09SecurityError("dependency_unavailable");
-  }
-  if (decision.effect === "deny" ||
-      (input.operation === "write" && decision.effect !== "allow")) {
-    throw new AuthorizationDeniedError();
   }
   return decision;
 }

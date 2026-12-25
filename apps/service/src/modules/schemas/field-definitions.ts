@@ -35,6 +35,14 @@ const expressionRuleInputSchema = Type.Object({
   dependencies: Type.Array(Type.String({ format: "uuid" }), { maxItems: 32 }),
 }, { additionalProperties: false });
 
+export const M05FieldSensitivitySchema = Type.Union([
+  Type.Literal("public"),
+  Type.Literal("internal"),
+  Type.Literal("confidential"),
+  Type.Literal("restricted"),
+]);
+export type M05FieldSensitivity = Static<typeof M05FieldSensitivitySchema>;
+
 export const M05FieldLocalizationInputSchema = Type.Object(
   {
     locale: localeSchema,
@@ -51,6 +59,7 @@ export const M05FieldDefinitionInputSchema = Type.Object(
     fieldKey: Type.String({ minLength: 1, maxLength: 64, pattern: "^[a-z][a-z0-9_]*$" }),
     typeKey: Type.String({ minLength: 1, maxLength: 64 }),
     typeConfiguration: Type.Record(Type.String(), Type.Unknown()),
+    sensitivity: Type.Optional(M05FieldSensitivitySchema),
     required: Type.Boolean(),
     constraints: Type.Optional(M05FieldConstraintsInputSchema),
     choiceRule: Type.Optional(expressionRuleInputSchema),
@@ -86,6 +95,7 @@ export const M05FieldDefinitionSchema = Type.Object(
     fieldKey: Type.String({ minLength: 1, maxLength: 64, pattern: "^[a-z][a-z0-9_]*$" }),
     typeKey: Type.String({ minLength: 1, maxLength: 64 }),
     typeConfiguration: Type.Record(Type.String(), Type.Unknown()),
+    sensitivity: M05FieldSensitivitySchema,
     required: Type.Boolean(),
     constraints: M05FieldConstraintsInputSchema,
     choiceRule: Type.Optional(expressionRuleInputSchema),
@@ -150,8 +160,9 @@ export class M05FieldDefinitionError extends TypeError {
 export function normalizeM05FieldDefinition(
   input: unknown,
   namespace: unknown,
-): Omit<M05FieldDefinitionInput, "localizations" | "deprecated"> & {
+): Omit<M05FieldDefinitionInput, "localizations" | "deprecated" | "sensitivity"> & {
   readonly deprecated: boolean;
+  readonly sensitivity: M05FieldSensitivity;
   readonly typeKey: M05SupportedFieldTypeKey;
   readonly typeConfiguration: M05CanonicalConfiguration;
   readonly constraints: readonly M05FieldConstraint[];
@@ -211,6 +222,8 @@ export function normalizeM05FieldDefinition(
     fieldKey: definition.fieldKey,
     typeKey: definition.typeKey as M05SupportedFieldTypeKey,
     typeConfiguration,
+    // Older schemas had no sensitivity metadata; classify them conservatively.
+    sensitivity: definition.sensitivity ?? "restricted",
     required: definition.required,
     constraints,
     ...(choiceRule ? { choiceRule } : {}),
@@ -276,6 +289,7 @@ export function createM05DefinitionMetadata(
   return Object.freeze({
     required: definition.required,
     nullable: definition.nullable,
+    sensitivity: definition.sensitivity,
     readOnly: definition.readOnly,
     writeOnce: definition.writeOnce,
     hiddenByDefault: definition.hiddenByDefault,
@@ -306,6 +320,7 @@ export function normalizeM05FieldDefinitionView(input: {
     fieldKey: input.fieldKey,
     typeKey: input.typeKey,
     typeConfiguration: input.typeConfiguration,
+    sensitivity: metadata.sensitivity as M05FieldSensitivity,
     required: metadata.required,
     constraints: input.constraints ?? metadata.constraints ?? [],
     ...(metadata.choiceRule === undefined ? {} : { choiceRule: metadata.choiceRule }),
@@ -409,11 +424,12 @@ function requireMetadata(value: unknown): Record<string, unknown> {
   const metadata = value as Record<string, unknown>;
   const keys = ["required", "nullable", "readOnly", "writeOnce", "hiddenByDefault", "deprecated", "protected"];
   if (keys.some((key) => typeof metadata[key] !== "boolean") ||
-      Object.keys(metadata).some((key) => ![...keys, "defaultValue", "constraints", "choiceRule", "requiredRule"].includes(key)) ||
+      Object.keys(metadata).some((key) => ![...keys, "defaultValue", "constraints", "choiceRule", "requiredRule", "sensitivity"].includes(key)) ||
+      metadata.sensitivity !== undefined && !Value.Check(M05FieldSensitivitySchema, metadata.sensitivity) ||
       (metadata.constraints !== undefined && !Value.Check(M05FieldConstraintsInputSchema, metadata.constraints))) {
     throw new M05FieldDefinitionError("M05_FIELD_DEFINITION_INVALID", "metadata");
   }
-  return metadata;
+  return { ...metadata, sensitivity: metadata.sensitivity ?? "restricted" };
 }
 
 function normalizeRuleReference(value: unknown): Static<typeof expressionRuleInputSchema> {

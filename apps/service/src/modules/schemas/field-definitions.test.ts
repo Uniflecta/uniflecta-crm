@@ -10,6 +10,7 @@ import {
   normalizeM05FieldDefinitionView,
   normalizeM05FieldId,
 } from "./index.js";
+import { createM05DefinitionMetadata } from "./field-definitions.js";
 
 const fieldId = "00000000-0000-4000-8000-000000000001";
 const schemaId = "00000000-0000-4000-8000-000000000002";
@@ -39,6 +40,7 @@ describe("M05 stable field identity and definition metadata", () => {
     expect(normalized.localizations.map(({ locale }) => locale)).toEqual(["en-US", "fr-FR"]);
     expect(normalizeM05FieldId(fieldId)).toBe(fieldId);
     expect(normalized.fieldKey).toBe("display_name");
+    expect(normalized.sensitivity).toBe("restricted");
     expect(Value.Check(M05FieldDefinitionSchema, {
       schemaId,
       schemaRevision: 1,
@@ -47,6 +49,41 @@ describe("M05 stable field identity and definition metadata", () => {
       protected: false,
       deprecated: normalized.deprecated,
     })).toBe(true);
+  });
+
+  it("stores explicit sensitivity and treats legacy field metadata as restricted", () => {
+    const publicField = normalizeM05FieldDefinition(input({ sensitivity: "public" }), "crm");
+    expect(publicField.sensitivity).toBe("public");
+    const publicView = normalizeM05FieldDefinitionView({
+      schemaId,
+      schemaRevision: 1,
+      fieldId,
+      ...publicField,
+      lifecycleStatus: "active",
+      definitionMetadata: createM05DefinitionMetadata(publicField),
+    });
+    expect(publicView.sensitivity).toBe("public");
+    expect(() => normalizeM05FieldDefinition(input({ sensitivity: "unknown" }), "crm"))
+      .toThrowError(expect.objectContaining({ code: "M05_FIELD_DEFINITION_INVALID" }));
+
+    const normalized = normalizeM05FieldDefinition(input(), "crm");
+    const legacyView = normalizeM05FieldDefinitionView({
+      schemaId,
+      schemaRevision: 1,
+      fieldId,
+      ...normalized,
+      lifecycleStatus: "active",
+      definitionMetadata: {
+        required: normalized.required,
+        nullable: normalized.nullable,
+        readOnly: normalized.readOnly,
+        writeOnce: normalized.writeOnce,
+        hiddenByDefault: normalized.hiddenByDefault,
+        deprecated: normalized.deprecated,
+        protected: false,
+      },
+    });
+    expect(legacyView.sensitivity).toBe("restricted");
   });
 
   it("rejects reserved names, namespaces, duplicate locales, malformed localization, and unbounded metadata", () => {
