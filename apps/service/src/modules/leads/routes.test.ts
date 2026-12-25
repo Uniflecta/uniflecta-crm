@@ -3,6 +3,8 @@ import type { FastifyPluginAsync } from "fastify";
 import type { AuthorizationPolicy } from "../../security/authorization.js";
 import type { IdentityProvider, TenantMembershipResolver } from "../../security/tenant-context.js";
 import { createApplication } from "../../server.js";
+import { LeadRepository } from "./repository.js";
+import { LeadService } from "./service.js";
 import type { LeadResponse } from "./api-contracts.js";
 import { createLeadRoutes, type LeadOperations } from "./routes.js";
 
@@ -127,5 +129,49 @@ describe("M02 lead API contracts", () => {
     expect(response.json()).toMatchObject({ code: "NOT_FOUND", category: "not_found" });
     expect(response.body).not.toContain(leadId);
     await harness.app.close();
+  });
+
+  it("enforces authorization in LeadService for both HTTP and direct callers", async () => {
+    const repository = {
+      get: vi.fn(async () => lead),
+      list: vi.fn(async () => ({ items: [lead], hasMore: false })),
+    } as unknown as LeadRepository;
+    const authorization: AuthorizationPolicy = {
+      isAllowed: vi.fn(async () => false),
+    };
+    const service = new LeadService(repository, authorization);
+    const app = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: {
+        identityProvider: {
+          authenticate: async () => ({ contractVersion: "m09.v1", issuer: "https://identity.test", subjectId: "subject" }),
+        },
+        membershipResolver: {
+          resolveMembership: async (identity, resolvedTenant) => ({
+            contractVersion: "m09.v1", issuer: identity.issuer, subjectId: identity.subjectId,
+            actorId, tenantId: resolvedTenant, membershipId,
+          }),
+        },
+        authorization,
+        m02Readiness: {
+          identityProviderConfigured: true,
+          activeMembershipResolverConfigured: true,
+          authorizationPolicyConfigured: true,
+        },
+      },
+      m02Routes: createLeadRoutes({ operations: service }),
+      logger: false,
+    });
+
+    const response = await app.inject({ method: "GET", url: `/api/v1/leads/${leadId}`, headers });
+    expect(response.statusCode).toBe(403);
+    expect(response.body).not.toContain(leadId);
+    expect(repository.get).not.toHaveBeenCalled();
+    await expect(service.get({
+      contractVersion: "m09.v1", issuer: "https://identity.test", subjectId: "subject",
+      actorId, tenantId, membershipId,
+    }, leadId)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(repository.get).not.toHaveBeenCalled();
+    await app.close();
   });
 });

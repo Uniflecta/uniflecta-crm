@@ -282,6 +282,10 @@ describe("createApplication", () => {
   });
 
   it("includes trusted adapter health in readiness when production resolution is required", async () => {
+    const authorization = {
+      isAllowed: async () => false,
+      checkHealth: vi.fn(async () => undefined),
+    };
     const identityProvider = {
       ...securityDependencies().identityProvider,
       checkHealth: vi.fn(async () => undefined),
@@ -292,7 +296,7 @@ describe("createApplication", () => {
     };
     const app = createApplication({
       database: { ping: async () => undefined, close: async () => undefined },
-      security: { ...securityDependencies(), identityProvider, membershipResolver },
+      security: { ...securityDependencies(), identityProvider, membershipResolver, authorization },
       trustedResolutionRequired: true,
       logger: false,
     });
@@ -300,12 +304,14 @@ describe("createApplication", () => {
     expect(ready.statusCode).toBe(200);
     expect(identityProvider.checkHealth).toHaveBeenCalledOnce();
     expect(membershipResolver.checkHealth).toHaveBeenCalledOnce();
+    expect(authorization.checkHealth).toHaveBeenCalledOnce();
     await app.close();
 
     const unavailableApp = createApplication({
       database: { ping: async () => undefined, close: async () => undefined },
       security: {
         ...securityDependencies(),
+        authorization: { isAllowed: async () => false, checkHealth: async () => { throw new Error("policy backend"); } },
         identityProvider: { authenticate: async () => null, checkHealth: async () => { throw new Error("provider URL"); } },
         membershipResolver: { resolveMembership: async () => null, checkHealth: async () => undefined },
       },
@@ -316,7 +322,23 @@ describe("createApplication", () => {
     expect(unavailable.statusCode).toBe(503);
     expect(unavailable.json()).toEqual({ status: "not_ready" });
     expect(unavailable.body).not.toContain("provider URL");
+    expect(unavailable.body).not.toContain("policy backend");
     await unavailableApp.close();
+
+    const missingPolicyHealthApp = createApplication({
+      database: { ping: async () => undefined, close: async () => undefined },
+      security: {
+        ...securityDependencies(),
+        identityProvider: { authenticate: async () => null, checkHealth: async () => undefined },
+        membershipResolver: { resolveMembership: async () => null, checkHealth: async () => undefined },
+      },
+      trustedResolutionRequired: true,
+      logger: false,
+    });
+    const missingPolicyHealth = await missingPolicyHealthApp.inject({ method: "GET", url: "/health/ready" });
+    expect(missingPolicyHealth.statusCode).toBe(503);
+    expect(missingPolicyHealth.json()).toEqual({ status: "not_ready" });
+    await missingPolicyHealthApp.close();
   });
 
   it("publishes a deterministic OpenAPI contract for only implemented public routes", async () => {

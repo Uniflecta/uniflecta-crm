@@ -47,6 +47,19 @@ describe("authorization boundary", () => {
       message: "The request could not be completed.",
     });
   });
+
+  it("fails closed on malformed policy results and cross-tenant resources", async () => {
+    const malformed = { isAllowed: async () => "allow" as unknown as boolean };
+    await expect(requireAuthorization(actor, malformed, "contacts:read"))
+      .rejects.toBeInstanceOf(AuthorizationDeniedError);
+
+    const isAllowed = vi.fn(async () => true);
+    await expect(requireAuthorization(actor, { isAllowed }, "contacts:read", {
+      objectType: "contact",
+      tenantId: "90000000-0000-4000-8000-000000000009",
+    })).rejects.toBeInstanceOf(AuthorizationDeniedError);
+    expect(isAllowed).not.toHaveBeenCalled();
+  });
   
     it("binds M02 policy resources to the verified actor tenant", () => {
       const resource = createM02AuthorizationResource(actor, "opportunity", {

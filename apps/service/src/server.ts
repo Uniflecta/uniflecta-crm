@@ -11,7 +11,10 @@ import {
   TypeBoxValidatorCompiler,
 } from "@fastify/type-provider-typebox";
 import type { ServiceDatabase } from "./persistence/database.js";
-import type { AuthorizationPolicy } from "./security/authorization.js";
+import {
+  checkAuthorizationPolicyHealth,
+  type AuthorizationPolicy,
+} from "./security/authorization.js";
 import { denyAllAuthorization } from "./security/authorization.js";
 import {
   DatabaseTenantMembershipResolver,
@@ -120,7 +123,8 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
   }>;
   let ipRateLimit: RateLimitCheck | undefined;
   let actorRateLimit: RateLimitCheck | undefined;
-  app.addHook("onReady", () => {
+  let protectedRoutesRegistered = false;
+  app.addHook("onReady", async () => {
     ipRateLimit = app.createRateLimit({
       max: rateLimitPolicy.ipMax,
       timeWindow: rateLimitPolicy.timeWindowMs,
@@ -134,6 +138,20 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
         return actor ? `actor:${actor.tenantId}:${actor.actorId}` : "actor:unresolved";
       },
     }) as unknown as RateLimitCheck;
+
+    if (protectedRoutesRegistered && process.env.NODE_ENV !== "test") {
+      const { identityProvider, membershipResolver, authorization } = options.security;
+      if (!identityProvider.checkHealth || !membershipResolver.checkHealth) {
+        throw new Error("Protected route security dependencies are unavailable.");
+      }
+      try {
+        await identityProvider.checkHealth();
+        await membershipResolver.checkHealth();
+        await checkAuthorizationPolicyHealth(authorization);
+      } catch {
+        throw new Error("Protected route security dependencies are unavailable.");
+      }
+    }
   });
 
   app.addHook("onRequest", async (request, reply) => {
@@ -356,6 +374,7 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
             }
             await identityProvider.checkHealth();
             await membershipResolver.checkHealth();
+            await checkAuthorizationPolicyHealth(options.security.authorization);
           }
           return reply.status(200).send({ status: "ready" as const });
         } catch {
@@ -365,6 +384,7 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
     );
 
     const registerTenantRoutes = (routes: FastifyPluginAsync) => {
+      protectedRoutesRegistered = true;
       api.register(async (secured) => {
         secured.addHook("preHandler", async (request) => {
           request.actorContext = await resolveActorContext(
@@ -471,7 +491,8 @@ function canRegisterProtectedRoutes(security: ServerSecurityDependencies): boole
   return security.allowTestIdentityHeader !== true &&
     security.identityProvider instanceof OidcIdentityProvider &&
     security.membershipResolver instanceof DatabaseTenantMembershipResolver &&
-    security.authorization !== denyAllAuthorization;
+    security.authorization !== denyAllAuthorization &&
+    typeof security.authorization.checkHealth === "function";
 }
 
 function isRequestValidationError(error: unknown): boolean {
