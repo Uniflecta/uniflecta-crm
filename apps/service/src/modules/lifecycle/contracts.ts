@@ -3,7 +3,7 @@ import { Value } from "typebox/value";
 import type { OperationContext } from "../../security/operation-context.js";
 
 /** Internal M06 domain contract. This is not a public HTTP/API version. */
-export const M06_CONTRACT_VERSION = "m06.lifecycle.v1" as const;
+export const M06_CONTRACT_VERSION = "m06.lifecycle.v2" as const;
 
 const noAdditionalProperties = { additionalProperties: false } as const;
 const identifier = Type.String({ minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._:/-]*$" });
@@ -44,7 +44,8 @@ export const M06OperationRequestSchema = Type.Union([
     contractVersion: Type.Literal(M06_CONTRACT_VERSION), operation: Type.Literal("execute_transition"),
     definition: M06LifecycleRevisionReferenceSchema, recordId: identifier,
     dimensionId: identifier, transitionId: identifier, expectedStateId: identifier,
-    expectedRecordVersion: positiveVersion, reason: Type.Optional(Type.String({ maxLength: 512 })),
+    targetStateId: identifier, expectedRecordVersion: positiveVersion,
+    reason: Type.Optional(Type.String({ maxLength: 512 })),
   }, noAdditionalProperties),
   Type.Object({
     contractVersion: Type.Literal(M06_CONTRACT_VERSION), operation: Type.Literal("read_history"),
@@ -55,13 +56,14 @@ export const M06OperationRequestSchema = Type.Union([
     contractVersion: Type.Literal(M06_CONTRACT_VERSION), operation: Type.Literal("override_transition"),
     definition: M06LifecycleRevisionReferenceSchema, recordId: identifier,
     dimensionId: identifier, transitionId: identifier, expectedStateId: identifier,
-    expectedRecordVersion: positiveVersion, justification: Type.String({ minLength: 1, maxLength: 512 }),
+    targetStateId: identifier, expectedRecordVersion: positiveVersion,
+    justification: Type.String({ minLength: 1, maxLength: 512 }),
   }, noAdditionalProperties),
   Type.Object({
     contractVersion: Type.Literal(M06_CONTRACT_VERSION), operation: Type.Literal("simulate_transition"),
     definition: M06LifecycleRevisionReferenceSchema, recordId: identifier,
     dimensionId: identifier, transitionId: identifier,
-    expectedStateId: identifier, expectedRecordVersion: positiveVersion,
+    expectedStateId: identifier, targetStateId: identifier, expectedRecordVersion: positiveVersion,
     sample: Type.Optional(Type.Unknown()),
   }, noAdditionalProperties),
   Type.Object({
@@ -140,6 +142,7 @@ export const M06AvailableTransitionSchema = Type.Object({
   transitionId: identifier,
   label: Type.String({ minLength: 1, maxLength: 160 }),
   order: Type.Integer({ minimum: 0, maximum: 100_000 }),
+  destinationStateIds: Type.Array(identifier, { minItems: 1, maxItems: 32, uniqueItems: true }),
 }, noAdditionalProperties);
 export type M06AvailableTransition = Static<typeof M06AvailableTransitionSchema>;
 
@@ -270,7 +273,7 @@ export const M06_OPERATION_REQUIREMENTS = Object.freeze({
   migrate_record: { authorization: "migration_authorization_before_discovery_or_mutation", transaction: "per_record_m04_m19_atomic_mutation", revision: "exact_source_and_target_pins" },
 } as const);
 
-/** Bounded generic JSON admission for candidate/sample payloads until M06-03 defines content schemas. */
+/** Bounded generic JSON admission for candidates/samples before owner-level semantic validation. */
 export function isM06BoundedJsonValue(input: unknown): boolean {
   let nodes = 0;
   let bytes = 0;
@@ -327,7 +330,7 @@ export const M06_SAFE_REJECTION_MESSAGES = Object.freeze({
   "lifecycle.policy_rejected": "The transition is not available.",
 } as const);
 
-/** Decode untrusted operation input; semantic candidate validation belongs to M06-03. */
+/** Decode bounded operation input; validate_definition retains invalid candidates for safe M06 diagnostics. */
 export function decodeM06OperationRequest(input: unknown): M06OperationRequest {
   if (!isM06BoundedJsonValue(input) || !Value.Check(M06OperationRequestSchema, input)) {
     throw new M06ContractInputError();

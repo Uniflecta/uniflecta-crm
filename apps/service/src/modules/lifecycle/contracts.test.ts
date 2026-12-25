@@ -22,12 +22,14 @@ describe("M06-02 lifecycle domain contracts", () => {
       dimensionId: "sales",
       transitionId: "qualify",
       expectedStateId: "new",
+      targetStateId: "qualified",
       expectedRecordVersion: 8,
       reason: "Qualified by review",
     });
     expect(request.operation).toBe("execute_transition");
     expect("tenantId" in request).toBe(false);
     expect("actorId" in request).toBe(false);
+    expect(() => decodeM06OperationRequest({ ...request, targetStateId: undefined })).toThrow();
     expect(() => decodeM06OperationRequest({ ...request, tenantId: "caller-tenant" })).toThrow();
     expect(() => decodeM06OperationRequest({ ...request, expectedRecordVersion: 0 })).toThrow();
     expect(() => decodeM06OperationRequest({
@@ -98,8 +100,20 @@ describe("M06-02 lifecycle domain contracts", () => {
     expect(isM06Outcome({
       contractVersion: M06_CONTRACT_VERSION,
       status: "success",
-      result: { advisory: true, definition: revision, observedStateId: "new", observedRecordVersion: 8, transitions: [], truncated: false },
+      result: {
+        advisory: true, definition: revision, observedStateId: "new", observedRecordVersion: 8,
+        transitions: [{ transitionId: "close", label: "Close", order: 20, destinationStateIds: ["won", "cancelled"] }],
+        truncated: false,
+      },
     }, "list_available_transitions")).toBe(true);
+    expect(isM06Outcome({
+      contractVersion: M06_CONTRACT_VERSION,
+      status: "success",
+      result: {
+        advisory: true, definition: revision, observedStateId: "new", observedRecordVersion: 8,
+        transitions: [{ transitionId: "close", label: "Close", order: 20 }], truncated: false,
+      },
+    }, "list_available_transitions")).toBe(false);
     expect(isM06Outcome({
       contractVersion: M06_CONTRACT_VERSION,
       status: "success",
