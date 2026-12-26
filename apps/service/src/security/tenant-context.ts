@@ -17,7 +17,7 @@ const UUID_PATTERN =
 
 export interface IdentityProvider {
   authenticate(request: FastifyRequest): Promise<VerifiedIdentity | null>;
-  checkHealth?(): Promise<void>;
+  checkHealth?(signal?: AbortSignal): Promise<void>;
 }
 
 export interface TenantMembershipResolver {
@@ -26,7 +26,7 @@ export interface TenantMembershipResolver {
     tenantId: string,
     request: FastifyRequest,
   ): Promise<ActorContext | null>;
-  checkHealth?(): Promise<void>;
+  checkHealth?(signal?: AbortSignal): Promise<void>;
 }
 
 export interface AuthenticatedIdentityProvider {

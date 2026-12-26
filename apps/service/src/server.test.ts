@@ -150,9 +150,8 @@ describe("createApplication", () => {
       expect(first.headers["referrer-policy"]).toBe("no-referrer");
       expect(first.headers["cache-control"]).toBe("no-store");
       expect(first.headers["access-control-allow-origin"]).toBeUndefined();
-      expect(second.statusCode).toBe(429);
-      expect(second.json()).toMatchObject({ code: "RATE_LIMITED", category: "throttled" });
-      expect(second.headers["retry-after"]).toBeDefined();
+      expect(second.statusCode).toBe(200);
+      expect(second.json()).toEqual({ status: "ok" });
       await app.close();
     });
 
@@ -181,7 +180,7 @@ describe("createApplication", () => {
       await app.close();
     });
 
-    it("fails closed with a sanitized dependency response when the limiter store fails", async () => {
+    it("keeps health probes available while failing closed for application routes when the limiter store fails", async () => {
       class FailingStore {
         constructor() {}
         child() { return this; }
@@ -196,8 +195,10 @@ describe("createApplication", () => {
         rateLimit: { store: FailingStore as unknown as FastifyRateLimitStoreCtor },
         logger: false,
       });
-      const response = await app.inject({ method: "GET", url: "/health/live" });
+      const live = await app.inject({ method: "GET", url: "/health/live" });
+      const response = await app.inject({ method: "GET", url: "/operation-context" });
 
+      expect(live.statusCode).toBe(200);
       expect(response.statusCode).toBe(503);
       expect(response.json()).toMatchObject({
         code: "RATE_LIMIT_UNAVAILABLE",
@@ -278,6 +279,30 @@ describe("createApplication", () => {
     expect(ready.statusCode).toBe(503);
     expect(ready.json()).toEqual({ status: "not_ready" });
     expect(ready.body).not.toContain("sensitive");
+    await app.close();
+  });
+
+  it("bounds required dependency readiness checks and recovers when dependencies return", async () => {
+    let available = false;
+    const app = createApplication({
+      database: {
+        ping: async () => {
+          if (!available) await new Promise<void>(() => undefined);
+        },
+        close: async () => undefined,
+      },
+      security: securityDependencies(),
+      healthCheckTimeoutMs: 20,
+      logger: false,
+    });
+
+    const timedOut = await app.inject({ method: "GET", url: "/health/ready" });
+    expect(timedOut.statusCode).toBe(503);
+    expect(timedOut.json()).toEqual({ status: "not_ready" });
+    available = true;
+    const recovered = await app.inject({ method: "GET", url: "/health/ready" });
+    expect(recovered.statusCode).toBe(200);
+    expect(recovered.json()).toEqual({ status: "ready" });
     await app.close();
   });
 
@@ -787,5 +812,33 @@ describe("createApplication", () => {
       }),
     );
     await app.close();
+  });
+
+  it("keeps production M18 routes unavailable without a live audit health probe", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    try {
+      const app = createApplication({
+        database: { ping: async () => undefined, close: async () => undefined },
+        security: {
+          ...securityDependencies(),
+          m18Readiness: {
+            identityProviderConfigured: true,
+            activeMembershipResolverConfigured: true,
+            authorizationPolicyConfigured: true,
+            requiredAuditAdapterConfigured: true,
+          },
+        },
+        m18Routes: async (routes) => {
+          routes.get("/audit-protected", async () => ({ allowed: true }));
+        },
+        logger: false,
+      });
+
+      const response = await app.inject({ method: "GET", url: "/audit-protected" });
+      expect(response.statusCode).toBe(404);
+      await app.close();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

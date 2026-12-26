@@ -24,6 +24,7 @@ import {
 } from "./security/tenant-context.js";
 import { OidcIdentityProvider } from "./security/oidc-identity-provider.js";
 import { createOperationContext } from "./security/operation-context.js";
+import { registerApplicationDrain, runHealthChecks } from "./runtime-lifecycle.js";
 import {
   mapPublicApiError,
   publicValidationFields,
@@ -54,6 +55,7 @@ export interface ServerSecurityDependencies {
     readonly activeMembershipResolverConfigured: boolean;
     readonly authorizationPolicyConfigured: boolean;
     readonly requiredAuditAdapterConfigured: boolean;
+    readonly checkRequiredAuditAdapterHealth?: (signal?: AbortSignal) => Promise<void>;
   };
   readonly allowTestIdentityHeader?: boolean;
   /** Exact trusted proxy addresses/CIDRs. Empty means forwarded headers are ignored. */
@@ -63,6 +65,10 @@ export interface ServerSecurityDependencies {
 
 export interface ApplicationOptions {
   readonly database: Pick<ServiceDatabase, "ping" | "close">;
+  /** Required external resources are closed with the database during shutdown. */
+  readonly resources?: readonly { close(): Promise<void> }[];
+  readonly healthCheckTimeoutMs?: number;
+  readonly shutdownTimeoutMs?: number;
   readonly security: ServerSecurityDependencies;
   readonly tenantRoutes?: FastifyPluginAsync;
   readonly m01Routes?: FastifyPluginAsync;
@@ -86,6 +92,9 @@ const readinessResponse = Type.Object({
   status: Type.Union([Type.Literal("ready"), Type.Literal("not_ready")]),
 });
 export function createApplication(options: ApplicationOptions): FastifyInstance {
+  const healthCheckTimeoutMs = options.healthCheckTimeoutMs ?? 2_000;
+  const shutdownTimeoutMs = options.shutdownTimeoutMs ?? 10_000;
+  let isDraining = false;
   const rateLimitPolicy = {
     ipMax: options.rateLimit?.ipMax ?? 120,
     actorMax: options.rateLimit?.actorMax ?? 60,
@@ -124,6 +133,7 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
   let ipRateLimit: RateLimitCheck | undefined;
   let actorRateLimit: RateLimitCheck | undefined;
   let protectedRoutesRegistered = false;
+  let requiredAuditHealthCheck: ((signal: AbortSignal) => Promise<void>) | undefined;
   app.addHook("onReady", async () => {
     ipRateLimit = app.createRateLimit({
       max: rateLimitPolicy.ipMax,
@@ -144,47 +154,64 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
       if (!identityProvider.checkHealth || !membershipResolver.checkHealth) {
         throw new Error("Protected route security dependencies are unavailable.");
       }
-      try {
-        await identityProvider.checkHealth();
-        await membershipResolver.checkHealth();
-        await checkAuthorizationPolicyHealth(authorization);
-      } catch {
+      const securityReady = await runHealthChecks([
+        (signal) => identityProvider.checkHealth!(signal),
+        (signal) => membershipResolver.checkHealth!(signal),
+        (signal) => checkAuthorizationPolicyHealth(authorization, signal),
+        ...(requiredAuditHealthCheck ? [requiredAuditHealthCheck] : []),
+      ], healthCheckTimeoutMs);
+      if (!securityReady) {
         throw new Error("Protected route security dependencies are unavailable.");
       }
     }
   });
 
   app.addHook("onRequest", async (request, reply) => {
-    if (!ipRateLimit) {
-      return sendRateLimitUnavailable(reply, request.id);
+    const requestPath = (request.raw.url ?? "").split("?", 1)[0];
+    const liveProbe = requestPath === "/health/live";
+    const readyProbe = requestPath === "/health/ready";
+    if (isDraining && !liveProbe && !readyProbe) {
+      return reply.status(503).send({
+        error: "The service is shutting down.",
+        code: "SERVICE_DRAINING",
+        category: "dependency_failure",
+        correlationId: request.id,
+      });
     }
-    try {
-      const result = await ipRateLimit(request as unknown);
-      if (!result.isAllowed && result.isExceeded) {
-        return sendRateLimited(reply, result.ttlInSeconds ?? 1, request.id);
+    // Health probes must remain reachable when the limiter is saturated or
+    // unavailable; the endpoints expose only fixed, non-sensitive statuses.
+    if ((request.raw.url?.length ?? 0) > 8_192) {
+      return reply.status(414).send({
+        error: "The request target is too long.",
+        code: "REQUEST_TARGET_TOO_LONG",
+        category: "validation",
+        correlationId: request.id,
+      });
+    }
+    const queryStart = request.raw.url?.indexOf("?") ?? -1;
+    if (
+      queryStart >= 0 &&
+      request.raw.url!.slice(queryStart + 1).split("&").length > 64
+    ) {
+      return reply.status(400).send({
+        error: "The request query is too complex.",
+        code: "QUERY_TOO_COMPLEX",
+        category: "validation",
+        correlationId: request.id,
+      });
+    }
+    if (!liveProbe && !readyProbe) {
+      if (!ipRateLimit) {
+        return sendRateLimitUnavailable(reply, request.id);
       }
-      if ((request.raw.url?.length ?? 0) > 8_192) {
-        return reply.status(414).send({
-          error: "The request target is too long.",
-          code: "REQUEST_TARGET_TOO_LONG",
-          category: "validation",
-          correlationId: request.id,
-        });
+      try {
+        const result = await ipRateLimit(request as unknown);
+        if (!result.isAllowed && result.isExceeded) {
+          return sendRateLimited(reply, result.ttlInSeconds ?? 1, request.id);
+        }
+      } catch {
+        return sendRateLimitUnavailable(reply, request.id);
       }
-      const queryStart = request.raw.url?.indexOf("?") ?? -1;
-      if (
-        queryStart >= 0 &&
-        request.raw.url!.slice(queryStart + 1).split("&").length > 64
-      ) {
-        return reply.status(400).send({
-          error: "The request query is too complex.",
-          code: "QUERY_TOO_COMPLEX",
-          category: "validation",
-          correlationId: request.id,
-        });
-      }
-    } catch {
-      return sendRateLimitUnavailable(reply, request.id);
     }
   });
 
@@ -313,7 +340,29 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
   });
 
   app.addHook("onClose", async () => {
-    await options.database.close();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const closures = Promise.allSettled([
+      Promise.resolve().then(() => options.database.close()),
+      ...(options.resources ?? []).map((resource) =>
+        Promise.resolve().then(() => resource.close()),
+      ),
+    ]);
+    const deadline = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), shutdownTimeoutMs);
+    });
+    const closeResults = await Promise.race([closures, deadline]);
+    if (timer !== undefined) clearTimeout(timer);
+    if (
+      closeResults === "timeout" ||
+      closeResults.some((result) => result.status === "rejected")
+    ) {
+      app.log.error("One or more service resources failed to close cleanly.");
+      throw new Error("Service resource cleanup failed.");
+    }
+  });
+
+  registerApplicationDrain(app, () => {
+    isDraining = true;
   });
 
   if (options.browserAuthRoutes) {
@@ -365,21 +414,28 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
         },
       },
       async (_request, reply) => {
-        try {
-          await options.database.ping();
-          if (options.trustedResolutionRequired) {
-            const { identityProvider, membershipResolver } = options.security;
-            if (!identityProvider.checkHealth || !membershipResolver.checkHealth) {
-              return reply.status(503).send({ status: "not_ready" as const });
-            }
-            await identityProvider.checkHealth();
-            await membershipResolver.checkHealth();
-            await checkAuthorizationPolicyHealth(options.security.authorization);
+        if (isDraining) return reply.status(503).send({ status: "not_ready" as const });
+        const checks = [
+          (_signal: AbortSignal) => options.database.ping(),
+        ];
+        const securityReadinessRequired = options.trustedResolutionRequired === true ||
+          (protectedRoutesRegistered && process.env.NODE_ENV !== "test");
+        if (securityReadinessRequired) {
+          const { identityProvider, membershipResolver } = options.security;
+          if (!identityProvider.checkHealth || !membershipResolver.checkHealth) {
+            return reply.status(503).send({ status: "not_ready" as const });
           }
-          return reply.status(200).send({ status: "ready" as const });
-        } catch {
-          return reply.status(503).send({ status: "not_ready" as const });
+          checks.push(
+            (signal: AbortSignal) => identityProvider.checkHealth!(signal),
+            (signal: AbortSignal) => membershipResolver.checkHealth!(signal),
+            (signal: AbortSignal) => checkAuthorizationPolicyHealth(options.security.authorization, signal),
+            ...(requiredAuditHealthCheck ? [requiredAuditHealthCheck] : []),
+          );
         }
+        const ready = await runHealthChecks(checks, healthCheckTimeoutMs);
+        return ready
+          ? reply.status(200).send({ status: "ready" as const })
+          : reply.status(503).send({ status: "not_ready" as const });
       },
     );
 
@@ -462,8 +518,12 @@ export function createApplication(options: ApplicationOptions): FastifyInstance 
       m18Readiness.activeMembershipResolverConfigured === true &&
       m18Readiness.authorizationPolicyConfigured === true &&
       m18Readiness.requiredAuditAdapterConfigured === true &&
+      (process.env.NODE_ENV === "test" || typeof m18Readiness.checkRequiredAuditAdapterHealth === "function") &&
       canRegisterProtectedRoutes(options.security)
     ) {
+      if (m18Readiness.checkRequiredAuditAdapterHealth) {
+        requiredAuditHealthCheck = (signal) => m18Readiness.checkRequiredAuditAdapterHealth!(signal);
+      }
       registerTenantRoutes(options.m18Routes);
     }
 

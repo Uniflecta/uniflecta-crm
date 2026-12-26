@@ -14,6 +14,8 @@ describe("parseServiceConfig", () => {
       port: 3001,
       poolMax: 10,
       connectionTimeoutMs: 5_000,
+      healthCheckTimeoutMs: 2_000,
+      shutdownTimeoutMs: 10_000,
       statementTimeoutMs: 30_000,
       lockTimeoutMs: 5_000,
       trustedProxyRanges: [],
@@ -56,6 +58,22 @@ describe("parseServiceConfig", () => {
       ...validEnvironment,
       TRUSTED_PROXY_RANGES: "10.0.0.0/33",
     })).toThrow(/valid IPs or CIDRs/);
+  });
+
+  it("bounds health-check and graceful-shutdown deadlines", () => {
+    expect(parseServiceConfig({
+      ...validEnvironment,
+      HEALTH_CHECK_TIMEOUT_MS: "750",
+      SHUTDOWN_TIMEOUT_MS: "15000",
+    })).toMatchObject({ healthCheckTimeoutMs: 750, shutdownTimeoutMs: 15_000 });
+    expect(() => parseServiceConfig({
+      ...validEnvironment,
+      HEALTH_CHECK_TIMEOUT_MS: "50",
+    })).toThrow(/HEALTH_CHECK_TIMEOUT_MS/);
+    expect(() => parseServiceConfig({
+      ...validEnvironment,
+      SHUTDOWN_TIMEOUT_MS: "70000",
+    })).toThrow(/SHUTDOWN_TIMEOUT_MS/);
   });
 
   it("allows the test identity adapter only in the test environment", () => {

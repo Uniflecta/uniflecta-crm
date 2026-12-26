@@ -17,6 +17,7 @@ import {
 } from "./security/tenant-context.js";
 import { createApplication } from "./server.js";
 import { browserSessionIdentityProvider, browserSessionMembershipResolver } from "./security/browser-auth-routes.js";
+import { checkStartupDatabase, shutdownApplication } from "./runtime-lifecycle.js";
 
 // Non-production instances without configured OIDC remain fail-closed. The
 // production config parser requires OIDC configuration, so these adapters
@@ -62,6 +63,8 @@ export async function start(): Promise<void> {
       : unconfiguredMembershipResolver;
   const app = createApplication({
     database,
+    healthCheckTimeoutMs: config.healthCheckTimeoutMs,
+    shutdownTimeoutMs: config.shutdownTimeoutMs,
     trustedResolutionRequired: config.environment === "production",
     security: {
       identityProvider,
@@ -85,11 +88,37 @@ export async function start(): Promise<void> {
   });
 
   try {
+    const databaseReady = await checkStartupDatabase(
+      database.ping,
+      config.healthCheckTimeoutMs,
+    );
+    if (!databaseReady) {
+      throw new Error("Required startup dependencies are unavailable.");
+    }
     await app.listen({ host: config.host, port: config.port });
   } catch (error) {
-    await app.close();
+    await shutdownApplication(
+      app,
+      config.shutdownTimeoutMs,
+      (exitCode) => process.exit(exitCode),
+    );
     throw error;
   }
+
+  const handleShutdown = () => {
+    process.off("SIGTERM", handleShutdown);
+    process.off("SIGINT", handleShutdown);
+    void shutdownApplication(
+      app,
+      config.shutdownTimeoutMs,
+      (exitCode) => process.exit(exitCode),
+    ).then((closed) => {
+      if (closed) process.exitCode = 0;
+      else process.exitCode = 1;
+    });
+  };
+  process.on("SIGTERM", handleShutdown);
+  process.on("SIGINT", handleShutdown);
 }
 
 if (process.argv[1]?.endsWith("/src/index.ts") || process.argv[1]?.endsWith("/dist/index.js")) {

@@ -7,6 +7,8 @@ export interface ServiceConfig {
   readonly port: number;
   readonly poolMax: number;
   readonly connectionTimeoutMs: number;
+  readonly healthCheckTimeoutMs: number;
+  readonly shutdownTimeoutMs: number;
   readonly statementTimeoutMs: number;
   readonly lockTimeoutMs: number;
   readonly trustedProxyRanges: readonly string[];
@@ -76,6 +78,20 @@ export function parseServiceConfig(
     100,
     120_000,
     "PG_CONNECT_TIMEOUT_MS",
+  );
+  const healthCheckTimeoutMs = parseInteger(
+    values.HEALTH_CHECK_TIMEOUT_MS,
+    2_000,
+    100,
+    10_000,
+    "HEALTH_CHECK_TIMEOUT_MS",
+  );
+  const shutdownTimeoutMs = parseInteger(
+    values.SHUTDOWN_TIMEOUT_MS,
+    10_000,
+    1_000,
+    60_000,
+    "SHUTDOWN_TIMEOUT_MS",
   );
   const statementTimeoutMs = parseInteger(
     values.PG_STATEMENT_TIMEOUT_MS,
@@ -166,6 +182,8 @@ export function parseServiceConfig(
     port,
     poolMax,
     connectionTimeoutMs,
+    healthCheckTimeoutMs,
+    shutdownTimeoutMs,
     statementTimeoutMs,
     lockTimeoutMs,
     trustedProxyRanges,

@@ -111,7 +111,7 @@ export interface AuthorizationPolicy {
     resource?: AuthorizationResource,
   ): Promise<boolean>;
   /** A live adapter probe required before production protected routes are enabled. */
-  checkHealth?(): Promise<void>;
+  checkHealth?(signal?: AbortSignal): Promise<void>;
   /** Optional M09 field-level decision contract; missing configuration fails closed. */
   decideField?(actor: ActorContext, input: {
     readonly operation: FieldDecision["operation"];
@@ -162,12 +162,13 @@ export async function requireAuthorization(
 /** Verify the live central policy dependency without exposing adapter details. */
 export async function checkAuthorizationPolicyHealth(
   policy: AuthorizationPolicy,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (typeof policy.checkHealth !== "function") {
     throw createM09SecurityError("dependency_unavailable");
   }
   try {
-    await policy.checkHealth();
+    await policy.checkHealth(signal);
   } catch {
     throw createM09SecurityError("dependency_unavailable");
   }

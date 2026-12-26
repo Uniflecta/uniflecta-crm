@@ -155,12 +155,15 @@ export class OidcIdentityProvider implements IdentityProvider {
   }
 
   /** Readiness probe: verify the configured signing-key endpoint is reachable. */
-  async checkHealth(): Promise<void> {
+  async checkHealth(signal?: AbortSignal): Promise<void> {
     try {
+      const requestSignal = signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(3_000)])
+        : AbortSignal.timeout(3_000);
       const response = await (this.options.fetch ?? globalThis.fetch)(this.options.jwksUri, {
         method: "GET",
         headers: { accept: "application/json" },
-        signal: AbortSignal.timeout(3_000),
+        signal: requestSignal,
       });
       if (!response.ok) throw new Error("JWKS endpoint is unavailable.");
       const payload: unknown = await response.json();

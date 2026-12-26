@@ -41,6 +41,8 @@ describeIfDatabase("M04 repository PostgreSQL integration", () => {
       port: 3001,
       poolMax: 1,
       connectionTimeoutMs: 5_000,
+      healthCheckTimeoutMs: 2_000,
+      shutdownTimeoutMs: 10_000,
       statementTimeoutMs: 30_000,
       lockTimeoutMs: 5_000,
       trustedProxyRanges: [],
