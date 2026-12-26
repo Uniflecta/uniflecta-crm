@@ -1,4 +1,5 @@
 export type FeatureGateState = "enabled" | "disabled" | "unavailable" | "stale";
+export type TenantAvailabilityState = FeatureGateState | "missing" | "expired";
 export type FeatureKillSwitchState = "active" | "inactive" | "unavailable" | "stale";
 
 export interface FeatureGateSources {
@@ -13,6 +14,8 @@ export type FeatureAvailabilityReason =
   | "release_gate_disabled"
   | "kill_switch_active"
   | "tenant_unavailable"
+  | "tenant_availability_missing"
+  | "tenant_availability_expired"
   | "source_unavailable"
   | "invalid_source_value";
 
@@ -89,13 +92,19 @@ export async function evaluateFeatureAvailability(
   } catch {
     return { enabled: false, reason: "source_unavailable" };
   }
+  if (tenantAvailability === "missing") {
+    return { enabled: false, reason: "tenant_availability_missing" };
+  }
+  if (tenantAvailability === "expired") {
+    return { enabled: false, reason: "tenant_availability_expired" };
+  }
   if (tenantAvailability === "disabled") {
     return { enabled: false, reason: "tenant_unavailable" };
   }
   if (tenantAvailability !== "enabled") {
     return {
       enabled: false,
-      reason: isGateState(tenantAvailability)
+      reason: isTenantAvailabilityState(tenantAvailability)
         ? "source_unavailable"
         : "invalid_source_value",
     };
@@ -110,6 +119,14 @@ function isGateState(value: unknown): value is FeatureGateState {
     value === "disabled" ||
     value === "unavailable" ||
     value === "stale"
+  );
+}
+
+function isTenantAvailabilityState(value: unknown): value is TenantAvailabilityState {
+  return (
+    isGateState(value) ||
+    value === "missing" ||
+    value === "expired"
   );
 }
 

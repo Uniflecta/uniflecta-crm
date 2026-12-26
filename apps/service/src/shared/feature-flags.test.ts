@@ -95,6 +95,20 @@ describe("evaluateFeatureAvailability", () => {
     ).resolves.toMatchObject({ enabled: false });
   });
 
+  it.each([
+    ["missing", "tenant_availability_missing"],
+    ["expired", "tenant_availability_expired"],
+  ] as const)("fails closed for %s tenant availability", async (state, reason) => {
+    await expect(
+      evaluateFeatureAvailability(
+        flag,
+        tenantA,
+        registeredFlags,
+        sources({ getTenantAvailability: async () => state }),
+      ),
+    ).resolves.toEqual({ enabled: false, reason });
+  });
+
   it("uses only the verified tenant passed by the caller and does not cache", async () => {
     const getTenantAvailability = vi.fn(async (_flag: string, tenantId: string) =>
       tenantId === tenantA ? "enabled" : "disabled",
