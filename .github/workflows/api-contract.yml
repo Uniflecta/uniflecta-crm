@@ -17,4 +17,4 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @uniflecta-crm/service exec vitest run src/server.test.ts
+      - run: pnpm --filter @uniflecta-crm/service exec vitest run src/server.test.ts src/modules/contacts/routes.test.ts src/modules/leads/routes.test.ts src/openapi-compatibility.test.ts
